@@ -1,0 +1,263 @@
+"""A looped Qwen3.5 (qwen3_5 text model) for training: the recipe of jasontitus/loopedqwen (MIT) in PyTorch.
+
+The base model stays frozen. Layers [core_start, core_end) run T times a token: pass 0 is the stock core, passes
+1..T-1 enter through a gated workspace (the previous pass's output, rms-matched to the anchor, blended into the anchor)
+and each core layer gets a low-rank cross-pass mixer before it and rank-r LoRA on its projections, with per-pass gains.
+The coda's first `coda_lora_layers` layers get LoRA (on when T > 1). Every gate starts at zero, so an untrained adapter
+gives the stock model at any T. The anchor is the prelude's output.
+
+    m_prev = the previous pass's output, pi = min(p-1, S-1), ri = min(T-1-p, S-1), S = t_max - 1
+    entry:  ns = rmsnorm(m_prev) * norm_s ; na = rmsnorm(anchor) * norm_a ; s_hat = ns * rms(anchor) / rms(ns)
+            x = anchor + tanh(gs) * (s_hat - anchor) + gm * (entry_b @ entry_a @ [ns, na])
+    mixer:  x = x + dk * x + g * (mix_b @ mix_a @ (rmsnorm(m_prev) * norm))        (before each core layer)
+    LoRA:   y = W x + (alpha / r) * B diag(1 + pass_delta[pi] + rem_delta[ri]) A x
+    LoopCD: h = m_{T-1} + omega (m_{T-1} - m_{T-2}), rescaled to rms(m_{T-1})           (inference, thinking only)
+gs, gm, g, dk are base vectors plus per-slot rows (pass and remaining-passes tables).
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
+
+import transformers.models.qwen3_5.modeling_qwen3_5 as M
+
+TARGETS = {
+    "linear_attn": ("in_proj_qkv", "in_proj_b", "in_proj_a", "out_proj"),
+    "self_attn": ("q_proj", "k_proj", "v_proj", "o_proj"),
+    "mlp": ("up_proj", "down_proj"),
+}
+
+
+@dataclasses.dataclass
+class LoopConfig:
+    core_start: int
+    core_end: int
+    t_max: int = 5
+    mixer_rank: int = 128
+    entry_rank: int = 128
+    lora_rank: int = 16
+    lora_alpha: float = 32.0
+    coda_lora_layers: int = 6
+
+    @property
+    def slots(self) -> int:
+        return max(1, self.t_max - 1)
+
+    @classmethod
+    def for_model(cls, n_layers: int, interval: int = 4, **kw) -> "LoopConfig":
+        """The 27B's split scaled: core = the middle quarter (whole attention blocks), coda LoRA = half the coda."""
+        start = round(n_layers * 24 / 64 / interval) * interval
+        end = round(n_layers * 40 / 64 / interval) * interval
+        kw.setdefault("coda_lora_layers", (n_layers - end) // 2)
+        return cls(core_start=start, core_end=end, **kw)
+
+
+class _Ctx:
+    """Which pass the core's LoRA serves (None: off) and whether the coda's LoRA is on."""
+    def __init__(self):
+        self.pi = None
+        self.ri = None
+        self.coda = False
+
+
+def _rms(x, eps=1e-6):
+    return torch.sqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)
+
+
+def _rmsnorm(x, w, eps=1e-5):
+    xf = x.float()
+    return xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps) * w
+
+
+class LoRALinear(nn.Module):
+    def __init__(self, base: nn.Linear, rank: int, alpha: float, slots: int | None, ctx: _Ctx, coda: bool):
+        super().__init__()
+        self.base = base
+        self.ctx, self.coda = ctx, coda
+        self.scale = alpha / rank
+        self.lora_a = nn.Parameter(torch.randn(rank, base.in_features) / math.sqrt(base.in_features))
+        self.lora_b = nn.Parameter(torch.zeros(base.out_features, rank))
+        if slots:
+            self.pass_delta = nn.Parameter(torch.zeros(slots, rank))
+            self.rem_delta = nn.Parameter(torch.zeros(slots, rank))
+
+    def forward(self, x):
+        y = self.base(x)
+        c = self.ctx
+        if self.coda:
+            if not c.coda:
+                return y
+            r = F.linear(x.float(), self.lora_a)
+        else:
+            if c.pi is None:
+                return y
+            r = F.linear(x.float(), self.lora_a) * (1 + self.pass_delta[c.pi] + self.rem_delta[c.ri])
+        return y + (self.scale * F.linear(r, self.lora_b)).to(y.dtype)
+
+
+class WorkspaceEntry(nn.Module):
+    def __init__(self, d: int, rank: int, slots: int):
+        super().__init__()
+        self.norm_s = nn.Parameter(torch.ones(d))
+        self.norm_a = nn.Parameter(torch.ones(d))
+        self.entry_a = nn.Parameter(torch.randn(rank, 2 * d) / math.sqrt(2 * d))
+        self.entry_b = nn.Parameter(torch.randn(d, rank) * 1e-3)
+        self.g_state_base = nn.Parameter(torch.zeros(d))
+        self.g_mix_base = nn.Parameter(torch.zeros(d))
+        self.g_state_pass = nn.Parameter(torch.zeros(slots, d))
+        self.g_state_rem = nn.Parameter(torch.zeros(slots, d))
+        self.g_mix_pass = nn.Parameter(torch.zeros(slots, d))
+        self.g_mix_rem = nn.Parameter(torch.zeros(slots, d))
+
+    def forward(self, m_prev, anchor, pi, ri):
+        ns = _rmsnorm(m_prev, self.norm_s)
+        na = _rmsnorm(anchor, self.norm_a)
+        a = anchor.float()
+        s_hat = ns * _rms(a) / _rms(ns)
+        delta = F.linear(F.linear(torch.cat([ns, na], -1), self.entry_a), self.entry_b)
+        gs = self.g_state_base + self.g_state_pass[pi] + self.g_state_rem[ri]
+        gm = self.g_mix_base + self.g_mix_pass[pi] + self.g_mix_rem[ri]
+        return (a + torch.tanh(gs) * (s_hat - a) + gm * delta).to(anchor.dtype)
+
+
+class Mixer(nn.Module):
+    def __init__(self, d: int, rank: int, slots: int):
+        super().__init__()
+        self.norm = nn.Parameter(torch.ones(d))
+        self.mix_a = nn.Parameter(torch.randn(rank, d) / math.sqrt(d))
+        self.mix_b = nn.Parameter(torch.randn(d, rank) * 1e-3)
+        self.gamma = nn.Parameter(torch.zeros(d))
+        self.delta_kappa = nn.Parameter(torch.zeros(d))
+        self.gamma_pass = nn.Parameter(torch.zeros(slots, d))
+        self.gamma_rem = nn.Parameter(torch.zeros(slots, d))
+        self.dkappa_pass = nn.Parameter(torch.zeros(slots, d))
+        self.dkappa_rem = nn.Parameter(torch.zeros(slots, d))
+
+    def forward(self, x, m_prev, pi, ri):
+        dlt = F.linear(F.linear(_rmsnorm(m_prev, self.norm), self.mix_a), self.mix_b)
+        g = self.gamma + self.gamma_pass[pi] + self.gamma_rem[ri]
+        dk = self.delta_kappa + self.dkappa_pass[pi] + self.dkappa_rem[ri]
+        xf = x.float()
+        return (xf + dk * xf + g * dlt).to(x.dtype)
+
+
+def loopcd(m_last, m_ref, omega):
+    h = m_last.float() + omega * (m_last.float() - m_ref.float())
+    return (h * _rms(m_last) / _rms(h)).to(m_last.dtype)
+
+
+class LoopedQwen35(nn.Module):
+    """base: a Qwen3_5ForCausalLM (frozen). Only the adapter's parameters train."""
+
+    def __init__(self, base, cfg: LoopConfig):
+        super().__init__()
+        self.base, self.cfg = base, cfg
+        for p in base.parameters():
+            p.requires_grad_(False)
+        tm = base.model
+        d = tm.config.hidden_size
+        self.ctx = _Ctx()
+        types = tm.config.layer_types
+        assert cfg.core_start < cfg.core_end <= len(tm.layers)
+        self.entry = WorkspaceEntry(d, cfg.entry_rank, cfg.slots)
+        self.mixers = nn.ModuleList(Mixer(d, cfg.mixer_rank, cfg.slots) for _ in range(cfg.core_start, cfg.core_end))
+        coda_end = cfg.core_end + cfg.coda_lora_layers
+        self.loras = nn.ModuleDict()
+        for il in list(range(cfg.core_start, cfg.core_end)) + list(range(cfg.core_end, coda_end)):
+            layer, coda = tm.layers[il], il >= cfg.core_end
+            for mod_name, projs in TARGETS.items():
+                mod = getattr(layer, mod_name, None)
+                if mod is None:
+                    continue
+                for pn in projs:
+                    lin = LoRALinear(getattr(mod, pn), cfg.lora_rank, cfg.lora_alpha, None if coda else cfg.slots,
+                                     self.ctx, coda)
+                    setattr(mod, pn, lin)
+                    self.loras[f"{'coda' if coda else 'core'}.{il}.{mod_name}.{pn}".replace(".", "__")] = lin
+        self.layer_types = types
+
+    # -- the adapter's own parameters (the LoRA modules hold the frozen base too)
+    def adapter_state(self):
+        return {k: v for k, v in self.named_parameters() if v.requires_grad}
+
+    def save(self, path):
+        from safetensors.torch import save_file
+        save_file({k: v.detach().float().contiguous().cpu() for k, v in self.adapter_state().items()}, path)
+        json.dump(dataclasses.asdict(self.cfg), open(path.rsplit(".", 1)[0] + ".json", "w"), indent=1)
+
+    def load(self, path):
+        from safetensors.torch import load_file
+        sd = load_file(path)
+        missing = set(self.adapter_state()) - set(sd)
+        assert not missing, f"missing {sorted(missing)[:5]}"
+        self.load_state_dict(sd, strict=False)
+
+    # -- forward pieces
+    def prepare(self, input_ids):
+        """Embeddings and the per-layer arguments, as Qwen3_5TextModel.forward builds them (no cache)."""
+        tm = self.base.model
+        emb = tm.embed_tokens(input_ids)
+        pos = torch.arange(emb.shape[1], device=emb.device).view(1, 1, -1).expand(4, emb.shape[0], -1)
+        text_pos, pos = pos[0], pos[1:]
+        mk = {"config": tm.config, "inputs_embeds": emb, "attention_mask": None, "cache": None, "position_ids": text_pos}
+        masks = {"full_attention": M.create_causal_mask(**mk), "linear_attention": M.create_recurrent_attention_mask(**mk)}
+        pe = tm.rotary_emb(emb, pos)
+        return emb, {"pe": pe, "masks": masks, "text_pos": text_pos}
+
+    def _layer(self, il, h, kw, pi=None, ri=None, coda=False, ckpt=False):
+        layer = self.base.model.layers[il]
+
+        def run(x):
+            c = self.ctx
+            c.pi, c.ri, c.coda = pi, ri, coda
+            try:
+                return layer(x, position_embeddings=kw["pe"], attention_mask=kw["masks"][self.layer_types[il]],
+                             position_ids=kw["text_pos"], cache=None, use_cache=False)
+            finally:
+                c.pi = c.ri = None
+                c.coda = False
+
+        return checkpoint(run, h, use_reentrant=False) if ckpt else run(h)
+
+    def stem(self, input_ids):
+        """Prelude + pass 0 (the stock core): (kw, anchor, m0)."""
+        h, kw = self.prepare(input_ids)
+        for il in range(self.cfg.core_start):
+            h = self._layer(il, h, kw)
+        anchor = h
+        for il in range(self.cfg.core_start, self.cfg.core_end):
+            h = self._layer(il, h, kw)
+        return kw, anchor, h
+
+    def passes(self, kw, anchor, m0, T, ckpt=False):
+        """Passes 1..T-1 from the stem: [m0, m1, ..., m_{T-1}]."""
+        cfg, S = self.cfg, self.cfg.slots
+        ms = [m0]
+        for p in range(1, T):
+            pi, ri = min(p - 1, S - 1), min(T - 1 - p, S - 1)
+            x = self.entry(ms[-1], anchor, pi, ri)
+            for k, il in enumerate(range(cfg.core_start, cfg.core_end)):
+                x = self.mixers[k](x, ms[-1], pi, ri)
+                x = self._layer(il, x, kw, pi=pi, ri=ri, ckpt=ckpt)
+            ms.append(x)
+        return ms
+
+    def coda(self, kw, h, lora=True, ckpt=False):
+        """The layers after the core and the final norm: (normed, pre_norm)."""
+        for il in range(self.cfg.core_end, len(self.base.model.layers)):
+            h = self._layer(il, h, kw, coda=lora, ckpt=ckpt)
+        return self.base.model.norm(h), h
+
+    def forward(self, input_ids, T=1, omega=0.0):
+        """Logits at depth T (LoopCD with omega > 0 and T >= 2). T=1 is the stock model."""
+        kw, anchor, m0 = self.stem(input_ids)
+        ms = self.passes(kw, anchor, m0, T)
+        h = loopcd(ms[-1], ms[-2], omega) if omega and T >= 2 else ms[-1]
+        normed, _ = self.coda(kw, h, lora=T > 1)
+        return self.base.lm_head(normed)
