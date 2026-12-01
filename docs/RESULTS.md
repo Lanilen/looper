@@ -1,5 +1,8 @@
 # Looped Qwen3.5: results so far
 
+> **2026-12-02: on hold.** The user found several implementation defects on review; every number below is suspect until they are fixed and the runs repeated.
+
+
 Current conclusions first; the tables below them; the full dated record in [LOG.md](LOG.md), the design in
 [PLAN.md](PLAN.md) and [PORT.md](PORT.md). Updated 2026-12-01.
 

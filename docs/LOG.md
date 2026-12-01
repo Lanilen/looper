@@ -375,3 +375,10 @@ fine ("Analyze the Request ... Step 1: Calculate Micah's distance"). Sampled as 
 items, temp 0.6, 4,096 cap): 1/16 right, 15 cut, both conv paths. The tails: the model has the answer and loops on
 "Wait, I should check if ... Yes. Okay, I'll write the response." The 0.8B in thinking mode rarely closes its thinking
 on GSM8K (the puzzles: 114/150 cut). p_think_bench will end with ~60 traces of 3,000: not a usable training set.
+
+## 2026-12-02: all looper runs stopped
+
+The user found several defects in the implementation on review; results from it are not to be trusted.
+Cancelled p_think_bench (01a2315d-db37-710d-7a31-0de509f41638) and p_nudge_bench
+(01a231b9-b613-41ff-24c3-bbec468c61c0); perseus cards free, no processes left. Nothing further queued.
+Numbers in RESULTS.md stand only until the defects are known and judged.
