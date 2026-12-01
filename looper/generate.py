@@ -19,6 +19,21 @@ def _prompt_ids(tok, item, thinking):
     return list(p["input_ids"] if hasattr(p, "keys") else p)
 
 
+def _nudged(ms, p, omega, anchor=None):
+    """The readout at pass p (ms index), LoopCD-nudged. omega: a float, or "aitken:MAX": per token the extrapolation
+    the observed convergence ratio implies, r = |m_p - m_p-1| / |m_p-1 - m_p-2|, omega = r / (1 - r) (the geometric
+    tail left after the last step) clamped to [0, MAX]; no nudge where p < 2."""
+    if isinstance(omega, str) and omega.startswith("aitken"):
+        if p < 2:
+            return ms[p]
+        mx = float(omega.split(":")[1])
+        d1 = (ms[p].float() - ms[p - 1].float()).norm(dim=-1, keepdim=True)
+        d0 = (ms[p - 1].float() - ms[p - 2].float()).norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        r = (d1 / d0).clamp(max=0.95)
+        return loopcd(ms[p], ms[p - 1], (r / (1 - r)).clamp(0, mx))
+    return loopcd(ms[p], ms[p - 1], omega) if omega else ms[p]
+
+
 def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_tau=None, stats=None):
     """Logits for the last position. exit_tau: run T passes but read each token out at the first pass p >= 1 whose
     step ||m_p - m_{p-1}|| / ||m_p|| is below tau (else the last), nudged by omega if set (LoopCD at the exit); the
@@ -49,14 +64,14 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_ta
             settled = steps < exit_tau
             # the first settled pass (1-based index into ms), else the last
             first = torch.where(settled.any(0), settled.float().argmax(0) + 1, torch.full_like(steps[0], T - 1).long())
-            cand = torch.stack([loopcd(ms[p], ms[p - 1], omega) if omega else ms[p] for p in range(1, T)])
+            cand = torch.stack([_nudged(ms, p, omega) for p in range(1, T)])
             idx = (first - 1)[None, ..., None].expand(1, *cand.shape[1:])
             out = cand.gather(0, idx)[0]
             if stats is not None:
                 stats.setdefault("exit", []).extend((first[:, -1] + 1).tolist())   # passes used, last position
                 stats.setdefault("steps", []).append(steps[:, :, -1].float().cpu())
         else:
-            out = loopcd(ms[-1], ms[-2], omega) if omega and T >= 2 else ms[-1]
+            out = _nudged(ms, T - 1, omega) if T >= 2 else ms[-1]
         coda_lora = T > 1
     for il in range(ce, len(tm.layers)):
         out = lm._layer(il, out, kw, coda=coda_lora, cache=caches[0])

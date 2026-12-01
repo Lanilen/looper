@@ -255,8 +255,9 @@ class LoopedQwen35(nn.Module):
             if cfg.momentum:
                 w = self.mom_base + self.mom_pass[pi]
                 start = (prev.float() + w * (prev.float() - before.float())).to(prev.dtype)
-            elif momentum:
-                start = loopcd(prev, before, momentum)
+            elif momentum:   # a float, or one weight a transition (a schedule: transition p uses momentum[p - 1])
+                mo = momentum[min(p - 1, len(momentum) - 1)] if isinstance(momentum, (list, tuple)) else momentum
+                start = loopcd(prev, before, mo) if mo else prev
             else:
                 start = prev
             x = self.entry(start, anchor, pi, ri)

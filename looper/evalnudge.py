@@ -55,6 +55,14 @@ def main():
             variants.append((f"exit{tau}" + (f"+cd{om}" if om else ""), dict(T=Tm, exit_tau=tau, omega=om)))
     for mo in (0.15, 0.3):
         variants.append((f"T{Tm}+mom{mo}", dict(T=Tm, momentum=mo)))
+    # the user 12-01: 0.15 spread as 1 + 2 + 4 + 8 over the transitions (a doubling schedule summing to 0.15)
+    dbl = [0.15 * 2 ** i / (2 ** (Tm - 1) - 1) for i in range(Tm - 1)]
+    variants.append((f"T{Tm}+dbl0.15", dict(T=Tm, momentum=dbl)))
+    # an adjusted readout nudge per token from the observed convergence ratio (Aitken): free, no training
+    for mx in (0.3, 1.0):
+        variants.append((f"T{Tm}+aitken{mx}", dict(T=Tm, omega=f"aitken:{mx}")))
+    for tau in taus:
+        variants.append((f"exit{tau}+aitken0.3", dict(T=Tm, exit_tau=tau, omega="aitken:0.3")))
     if a.variants:
         keep = tuple(a.variants.split(","))
         variants = [(n, k) for n, k in variants if n.startswith(keep)]
