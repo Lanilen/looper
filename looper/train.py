@@ -182,6 +182,8 @@ def main():
     ap.add_argument("--mono-rel", type=float, default=0.02)
     ap.add_argument("--momentum", action="store_true", help="a learned per-pass over-relaxation gate (zero init)")
     ap.add_argument("--traces", help="train on self-distilled traces (looper.traces) instead of the direct tasks")
+    ap.add_argument("--source", default="tasks", help="direct-answer items: tasks (our puzzles) or rg (looper.bench's "
+                    "Reasoning Gym tasks: --tasks items a task from rg:train, --val from rg:val)")
     ap.add_argument("--control", action="store_true",
                     help="no loop: the same LoRA on the core (once) and the coda at depth 1, to separate fine-tuning from depth")
     a = ap.parse_args()
@@ -198,8 +200,13 @@ def main():
     lm.train()
     base.eval()   # no dropout in the frozen model
     sr = tuple(int(x) for x in a.steps_range.split(","))
-    train = [json.loads(l) for l in open(a.traces)] if a.traces else T_.build(a.tasks, T_.SPLITS["train"], sr)
-    val = T_.build(a.val, T_.SPLITS["val"], sr)
+    if a.source == "rg":
+        from looper import bench
+        train = [json.loads(l) for l in open(a.traces)] if a.traces else bench.load("rg:train", a.tasks)
+        val = bench.load("rg:val", a.val)
+    else:
+        train = [json.loads(l) for l in open(a.traces)] if a.traces else T_.build(a.tasks, T_.SPLITS["train"], sr)
+        val = T_.build(a.val, T_.SPLITS["val"], sr)
     weights = [float(x) for x in a.depth_weights.split(",")] if a.depth_weights else None
 
     params = lm.adapter_state()

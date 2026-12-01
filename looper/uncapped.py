@@ -21,7 +21,7 @@ def main():
     tasks = sorted({runs[next(iter(runs))][i]["task"] for i in common})
     print(f"  {'run':14s} {'common':>8s} {'all':>7s} {'own':>13s}  " + " ".join(f"{t:>8s}" for t in tasks))
     for name, rows in runs.items():
-        right = lambda i: rows[i]["finish"] == "stop" and rows[i]["got"] == rows[i]["answer"]
+        right = lambda i: rows[i]["ok"] if "ok" in rows[i] else (rows[i]["finish"] == "stop" and rows[i]["got"] == rows[i]["answer"])
         c = sum(right(i) for i in common)
         own = [i for i in range(n) if rows[i]["finish"] == "stop"]
         per = []

@@ -12,6 +12,7 @@ import torch
 from looper.model import LoopConfig, LoopedQwen35
 from looper import tasks as T_
 from looper.generate import generate, final_answer, _prompt_ids
+from looper import bench
 
 
 def main():
@@ -23,12 +24,21 @@ def main():
     ap.add_argument("--max-new", type=int, default=3072)
     ap.add_argument("--steps", default="3,10")
     ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--source", default="tasks", help="tasks (our puzzles) or a looper.bench source, e.g. gsm8k:train, "
+                    "math:train (--n = prompts in all, 0 = every one)")
     a = ap.parse_args()
     from transformers import AutoTokenizer, Qwen3_5ForCausalLM
     tok = AutoTokenizer.from_pretrained(a.model)
     base = Qwen3_5ForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to("cuda").eval()
     lm = LoopedQwen35(base, LoopConfig.for_model(base.config.num_hidden_layers)).to("cuda")
-    items = T_.build(a.n, T_.SPLITS["train"] + 7, tuple(int(x) for x in a.steps.split(",")))
+    if a.source == "tasks":
+        items = T_.build(a.n, T_.SPLITS["train"] + 7, tuple(int(x) for x in a.steps.split(",")))
+        right = lambda it, r: final_answer(r["text"]) == it["answer"]
+    else:
+        items = []
+        for src in a.source.split("+"):
+            items += bench.load(src, a.n)
+        right = lambda it, r: bench.check(it, r["text"])
     for i, it in enumerate(items):
         it["id"] = i
     best, n_ok, n_all, thinks = {}, 0, 0, []
@@ -36,10 +46,10 @@ def main():
         res = generate(lm, tok, items, mode="loop", T=1, max_new=a.max_new, batch=a.batch, seed=1000 * s,
                        log=lambda m: print(m, flush=True))
         for it, r in zip(items, res):
-            ok = r["finish"] == "stop" and final_answer(r["text"]) == it["answer"]
+            ok = r["finish"] == "stop" and right(it, r)
             n_ok += ok; n_all += 1; thinks.append(r["think_tokens"])
             if ok and (it["id"] not in best or r["tokens"] < len(best[it["id"]]["gen_ids"])):
-                best[it["id"]] = {"task": it["task"], "steps": it["steps"], "answer": it["answer"],
+                best[it["id"]] = {"task": it["task"], "steps": it.get("steps", it.get("level")), "answer": it["answer"],
                                   "prompt_ids": _prompt_ids(tok, it, True), "gen_ids": r["gen_ids"],
                                   "think_tokens": r["think_tokens"]}
         print(f"sample {s}: stock accuracy {n_ok}/{n_all}, thinking mean {st.mean(thinks):.0f} median "
