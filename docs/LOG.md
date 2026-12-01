@@ -366,3 +366,12 @@ that's on perseus is also mirrored on kallista". bin/mirror-perseus copies to th
 ~/lab-results/preview job folder that mentions the looper or the 9B evals (results, tables, traces, adapters) and
 /mnt/md0/evals (datasets + 9B eval answers); adds and updates only, model weights not copied. Kallista systemd user
 timer looper-mirror.timer runs it every 15 min (first run: 17 job folders, 9 s).
+
+## 12-02: p_gen_check: ROCm generation is fine; the stock 0.8B doomloops on GSM8K when thinking
+p_think_bench's trace stage, sample 0: stock right 29/3000, median thinking at the 4,096 cap. p_gen_check
+01a23317-1e2d (R9700 b): looper's cache path matches HF generate token for token at T=1 and T=3 (batch 1 exact, batch
+4 parts only where HF's own batch does), with the shift-sum conv and with transformers' own conv; greedy starts read
+fine ("Analyze the Request ... Step 1: Calculate Micah's distance"). Sampled as the trace stage does (16 GSM8K test
+items, temp 0.6, 4,096 cap): 1/16 right, 15 cut, both conv paths. The tails: the model has the answer and loops on
+"Wait, I should check if ... Yes. Okay, I'll write the response." The 0.8B in thinking mode rarely closes its thinking
+on GSM8K (the puzzles: 114/150 cut). p_think_bench will end with ~60 traces of 3,000: not a usable training set.
