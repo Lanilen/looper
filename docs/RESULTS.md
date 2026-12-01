@@ -4,7 +4,9 @@ Current conclusions first; the tables below them; the full dated record in [LOG.
 [PLAN.md](PLAN.md) and [PORT.md](PORT.md). Updated 2026-12-01.
 
 ## Where it stands
-- **The 0.8B comparisons so far can't tell (12-02).** Both arms' big jump over stock is mostly shortcuts: on the
+- **On a shortcut-free task the loop still only ties the control (12-02).** Reasoning Gym chain_sum (2% floor):
+  loop 45% at 2 passes, control 47%; overall 41.3 vs 42.5%. Thinking on GSM8K/MATH and the nudges are running.
+- **The 0.8B comparisons on our own puzzles couldn't tell (12-02).** Both arms' big jump over stock is mostly shortcuts: on the
   path task a glance at the edge list (no way in/out = -1, a direct edge = 1) scores 64% with no search, and trained
   models score ~69%; stock just guesses (its 20.7% = always answering the commonest answer). Items that need depth are
   a minority, so loop = control says little either way. v2 tasks without shortcuts are proposed (LOG.md 12-02).
@@ -22,6 +24,18 @@ Current conclusions first; the tables below them; the full dated record in [LOG.
   checking on ours (the 6 and 7 rows of k_loop08a).
 - **Scoring was fixed 12-01:** the 0.8B tables before looper 64e121c counted a cut-off answer's last number (luck on
   small answer spaces). Tables from that commit on are strict, with the old score kept as `acc_loose`.
+
+### Trusted benchmarks, direct answers (k_rg_direct, 12-02)
+Reasoning Gym, 1,500 steps on 6,000 items, 300 test items a task; teacher-forced exact match.
+
+| | stock | loop 1 pass | T2 | T3 | T5 | no-loop control |
+|---|---|---|---|---|---|---|
+| chain_sum (floor 2%) | 0.0 | 39.0 | 45.0 | 44.3 | 42.7 | 46.7 |
+| string_manipulation (floor 29%) | 0.0 | 38.0 | 37.0 | 36.7 | 37.0 | 41.3 |
+| family_relationships | 7.0 | 100 | 100 | 100 | 100 | 99.7 (saturated) |
+| all, with BBH tracking (no transfer, at chance) | 4.4 | 40.6 | 41.3 | 41.1 | 40.9 | 42.5 |
+
+Extra passes beat the loop's own single pass on long sums, but the control matches or beats the loop everywhere.
 
 ## 9B baselines (no loop)
 One R9700 each, llama-server -np 8, temp 0.6 / top-p 0.95 / top-k 20, 32k-token cap. AIME 2025: 30 problems x 4

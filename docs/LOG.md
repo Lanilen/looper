@@ -337,3 +337,25 @@ condition: Qwen/Qwen3.5-9B BF16 download p_dl_q35 01a231ca-a741-c753-0412-9e1b19
 /mnt/md0/models/qwen3.5-9b, revision c2022362); /mnt/md0/models/qwen3.8-9b-distill deleted on perseus (50 GB: HF
 safetensors + BF16/Q8_0/Q4_K_M GGUFs) and Kallista (5.5 GB Q4_K_M). Eval answers kept in /mnt/md0/evals/runs/d38q*.
 - 12-02 02:31: p_dl_q35 done: /mnt/md0/models/qwen3.5-9b on perseus, 19.33 GB, 4 shards, 775 tensors (15 MTP), all shards present.
+
+## 12-02 03:08: k_rg_direct done: Reasoning Gym + BBH tracking, direct answers, loop vs control (Ti)
+1,500 steps on 6,000 RG train items each (loop 1,892 s, control 1,458 s); teacher-forced exact match on 300 RG test items
+a task + 750 BBH tracking (no BBH in training). Floors: chain_sum 2%, string_manipulation 29%, family 29%, track
+chance 33/20/14%.
+
+| | stock | loop 1 pass (T1L) | T2 | T3 | T5 | control |
+|---|---|---|---|---|---|---|
+| chain_sum | 0.0 | 39.0 | 45.0 | 44.3 | 42.7 | 46.7 |
+| string_manipulation | 0.0 | 38.0 | 37.0 | 36.7 | 37.0 | 41.3 |
+| family_relationships | 7.0 | 100 | 100 | 100 | 100 | 99.7 |
+| track3 / 5 / 7 | 19.2 / 0.8 / 0.4 | 32.0 / 14.0 / 9.6 | 31.2 / 14.0 / 9.2 | | 31.2 / 14.0 / 9.2 | 32.0 / 13.2 / 10.0 |
+| all | 4.4 | 40.6 | 41.3 | 41.1 | 40.9 | 42.5 |
+| answer CE | 3.218 | 0.689 | 0.660 | 0.661 | 0.667 | 0.698 |
+
+- The loop's extra passes help over its own single pass on chain_sum (7 terms 28 -> 44% at T3, 8 terms 19 -> 31% at
+  T5), but the no-loop control trained on the same data does as well or better (7 terms 39%, 8 terms 33%, 10 terms 26
+  vs 20%). Within +-7 points a cell (~40 items), so: loop = control again, now on a task with a 2% floor.
+- The loop's answer CE is 5% lower than the control's (0.660 vs 0.698) without more exact answers.
+- family_relationships saturates (100% both): no depth signal, drop it or make it harder. BBH tracking does not
+  transfer from RG training (at or below chance for both): uninformative here.
+- Past 2 passes: flat to slightly worse (T2 41.3, T5 40.9).
