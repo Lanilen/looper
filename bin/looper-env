@@ -1,0 +1,33 @@
+#!/bin/bash
+# Runs looper's Python on the cards the lab's broker granted, and only on those:
+#   card run --task loop9b -- bash bin/looper-env -m looper.train ...
+# On an AMD box (perseus) each CARD_PCI_i becomes ROCm's id for that card, read from the kernel's GPU list without
+# opening a GPU; ROCR_VISIBLE_DEVICES hides the rest and rocm-hide-gpus keeps ROCm from failing on the RX 480s (after
+# partitioned-moe's bin/pmoe-env). On Kallista (NVIDIA, one card) it only runs the venv's Python.
+set -euo pipefail
+here=$(cd "$(dirname "$0")/.." && pwd)
+die() { echo "looper-env: $*" >&2; exit 1; }
+V=${LOOPER_VENV:-$HOME/venvs/loop}
+[ -x "$V/bin/python" ] || die "no venv at $V (bash env/setup-venv-rocm.sh on perseus)"
+[ -n "${CARD_PCI_0:-}" ] || die "no CARD_PCI_0: GPU work runs inside a grant (card run --task ... -- ...)"
+if [ -d /sys/class/kfd/kfd/topology/nodes ] && ! command -v nvidia-smi >/dev/null; then
+  ids=(); i=0
+  while v=CARD_PCI_$i; [ -n "${!v:-}" ]; do
+    c=${!v}
+    bdf=$(( 16#$(echo $c | cut -d: -f2) << 8 | 16#$(echo $c | cut -d: -f3 | cut -d. -f1) << 3 | $(echo $c | cut -d. -f2) ))
+    uid=""
+    for p in /sys/class/kfd/kfd/topology/nodes/*/properties; do
+      [ "$(awk '/^location_id/ {print $2}' $p)" = $bdf ] && uid=$(awk '/^unique_id/ {print $2}' $p)
+    done
+    [ -n "$uid" ] && [ "$uid" != 0 ] || die "no ROCm node for $c"
+    ids+=("$(python3 -c "print('GPU-%016x' % $uid)")")
+    i=$((i + 1))
+  done
+  export ROCR_VISIBLE_DEVICES=$(IFS=,; echo "${ids[*]}")
+  export LD_PRELOAD=$HOME/.local/lib/librocm-hide-gpus.so
+  [ -f "$LD_PRELOAD" ] || die "no $LD_PRELOAD (make install in ~/src/rocm-hide-gpus)"
+fi
+export PYTHONPATH=$here PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+cd "$here"
+exec "$V/bin/python" "$@"
