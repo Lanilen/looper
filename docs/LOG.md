@@ -359,3 +359,10 @@ chance 33/20/14%.
 - family_relationships saturates (100% both): no depth signal, drop it or make it harder. BBH tracking does not
   transfer from RG training (at or below chance for both): uninformative here.
 - Past 2 passes: flat to slightly worse (T2 41.3, T5 40.9).
+
+## 12-02 08:25: all looper runs on perseus from here; mirrored to Kallista
+The user: "We'll be running everything on perseus so I can use kallista for other stuff ... make sure all the stuff
+that's on perseus is also mirrored on kallista". bin/mirror-perseus copies to the same paths on Kallista: every
+~/lab-results/preview job folder that mentions the looper or the 9B evals (results, tables, traces, adapters) and
+/mnt/md0/evals (datasets + 9B eval answers); adds and updates only, model weights not copied. Kallista systemd user
+timer looper-mirror.timer runs it every 15 min (first run: 17 job folders, 9 s).

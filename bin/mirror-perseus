@@ -1,0 +1,15 @@
+#!/bin/bash
+# mirror-perseus: copy the looped-9B work on perseus to Kallista at the same paths (the user 12-02: runs go to perseus,
+# "make sure all the stuff that's on perseus is also mirrored on kallista so I can keep track of it").
+#   job folders under ~/lab-results/preview whose files mention the looper or the 9B evals (results, logs, tables,
+#   traces, adapters), and /mnt/md0/evals (datasets + the 9B eval answers). Model weights are not copied.
+# Adds and updates only (never deletes on Kallista). Run by the systemd user timer looper-mirror.timer every 15 min.
+set -u
+H=perseus-claude
+dirs=$(ssh -o BatchMode=yes $H 'cd ~/lab-results/preview && grep -ls "src/looper\|looper\.\|/mnt/md0/evals\|qwen3.5-9b" */* | cut -d/ -f1 | sort -u') || exit 1
+n=0
+for d in $dirs; do
+  rsync -a --partial $H:lab-results/preview/$d/ ~/lab-results/preview/$d/ && n=$((n + 1))
+done
+rsync -a --partial $H:/mnt/md0/evals/ /mnt/md0/evals/
+echo "$(date '+%F %T') mirrored $n job folders + /mnt/md0/evals from perseus"
