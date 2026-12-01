@@ -14,6 +14,7 @@ import argparse, json, math, os, random, sys, time
 
 import torch
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from looper.model import LoopConfig, LoopedQwen35, loopcd
 from looper import tasks as T_
@@ -63,6 +64,26 @@ def kl_topk(t_v, t_i, s_logits):
     p_tail = (1 - p.sum(-1)).clamp_min(1e-7)
     q_tail = (1 - s_k.exp().sum(-1)).clamp_min(1e-7)
     return (p * (t_v - s_k)).sum(-1) + p_tail * (p_tail.log() - q_tail.log())
+
+
+CHUNK = 512   # positions a chunk: logits over the 248k vocabulary are ~0.5 GB a chunk in fp32
+
+
+def chunked_losses(lm, h, tgt, t_v, t_i):
+    """CE (answer tokens) and KL (every position), a chunk of positions at a time, each chunk's logits recomputed in
+    backward (never all of them alive at once)."""
+    n_ce = (tgt != -100).sum().clamp_min(1)
+
+    def part(hc, tc, vc, ic):
+        lg = lm.base.lm_head(hc).float()
+        ce_sum = F.cross_entropy(lg, tc, ignore_index=-100, reduction="sum")
+        return ce_sum, kl_topk(vc, ic, lg).sum()
+
+    ce, kl = 0.0, 0.0
+    for i in range(0, len(h), CHUNK):
+        c, k = checkpoint(part, h[i:i + CHUNK], tgt[i:i + CHUNK], t_v[i:i + CHUNK], t_i[i:i + CHUNK], use_reentrant=False)
+        ce, kl = ce + c, kl + k
+    return ce / n_ce, kl / len(h)
 
 
 def sample_depth(rng, t_max, weights):
@@ -198,7 +219,10 @@ def main():
             with torch.no_grad():
                 kw, anchor, m0 = lm.stem(x)
                 t_norm, _ = lm.coda(kw, m0, lora=False)
-                t_v, t_i = topk_teacher(lm.base.lm_head(t_norm[valid]), a.kl_topk)
+                t_flat = t_norm[valid]
+                tops = [topk_teacher(lm.base.lm_head(t_flat[i:i + CHUNK]), a.kl_topk) for i in range(0, len(t_flat), CHUNK)]
+                t_v, t_i = torch.cat([v for v, _ in tops]), torch.cat([i for _, i in tops])
+                del t_norm, t_flat, tops
             if a.control:
                 T = 1
                 s_norm, _ = lm.coda(kw, lm.core_with_lora(kw, anchor, ckpt=True), lora=True, ckpt=True)
@@ -206,9 +230,7 @@ def main():
                 T = sample_depth(rng, a.t_max, weights)
                 ms = lm.passes(kw, anchor, m0, T, ckpt=True)
                 s_norm, _ = lm.coda(kw, ms[-1], lora=True, ckpt=True)
-            s_logits = lm.base.lm_head(s_norm[valid])
-            ce = F.cross_entropy(s_logits.float(), tgt[valid], ignore_index=-100)
-            kl = kl_topk(t_v, t_i, s_logits).mean()
+            ce, kl = chunked_losses(lm, s_norm[valid], tgt[valid], t_v, t_i)
             loss = (ce + a.lam_kl * kl) / a.accum
             loss.backward()
             stats["ce"] += ce.item() / a.accum
