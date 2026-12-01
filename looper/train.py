@@ -38,6 +38,20 @@ def batches(tok, items, batch, max_len, rng):
             yield [encode(tok, it, max_len) for it in items[i:i + batch]]
 
 
+def split_tokens(enc, budget):
+    """Micro-batches of one batch whose padded size (items x longest) stays within budget tokens; an item longer
+    than the budget goes alone. Sorted by length so the padding stays small."""
+    if not budget:
+        return [enc]
+    out, cur = [], []
+    for e in sorted(enc, key=lambda e: len(e[0])):
+        if cur and (len(cur) + 1) * len(e[0]) > budget:
+            out.append(cur)
+            cur = []
+        cur.append(e)
+    return out + [cur]
+
+
 def collate(enc, pad, dev):
     L = max(len(ids) for ids, _ in enc)
     x = torch.full((len(enc), L), pad, dtype=torch.long)
@@ -149,6 +163,7 @@ def main():
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--accum", type=int, default=2)
     ap.add_argument("--max-len", type=int, default=1024)
+    ap.add_argument("--max-tokens", type=int, default=0, help="split each batch so a micro-batch pads to at most this many tokens")
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--lora-lr", type=float, default=1e-4)
     ap.add_argument("--lam-kl", type=float, default=0.15)
@@ -215,27 +230,30 @@ def main():
             g["lr"] = lr * f
         stats = {"ce": 0.0, "kl": 0.0, "T": []}
         for _ in range(a.accum):
-            x, tgt, valid = collate(next(it), pad, dev)
-            with torch.no_grad():
-                kw, anchor, m0 = lm.stem(x)
-                t_norm, _ = lm.coda(kw, m0, lora=False)
-                t_flat = t_norm[valid]
-                tops = [topk_teacher(lm.base.lm_head(t_flat[i:i + CHUNK]), a.kl_topk) for i in range(0, len(t_flat), CHUNK)]
-                t_v, t_i = torch.cat([v for v, _ in tops]), torch.cat([i for _, i in tops])
-                del t_norm, t_flat, tops
-            if a.control:
-                T = 1
-                s_norm, _ = lm.coda(kw, lm.core_with_lora(kw, anchor, ckpt=True), lora=True, ckpt=True)
-            else:
-                T = sample_depth(rng, a.t_max, weights)
-                ms = lm.passes(kw, anchor, m0, T, ckpt=True)
-                s_norm, _ = lm.coda(kw, ms[-1], lora=True, ckpt=True)
-            ce, kl = chunked_losses(lm, s_norm[valid], tgt[valid], t_v, t_i)
-            loss = (ce + a.lam_kl * kl) / a.accum
-            loss.backward()
-            stats["ce"] += ce.item() / a.accum
-            stats["kl"] += kl.item() / a.accum
+            batch = next(it)
+            T = 1 if a.control else sample_depth(rng, a.t_max, weights)
             stats["T"].append(T)
+            for sub in split_tokens(batch, a.max_tokens):
+                share = len(sub) / len(batch) / a.accum
+                x, tgt, valid = collate(sub, pad, dev)
+                with torch.no_grad():
+                    kw, anchor, m0 = lm.stem(x)
+                    t_norm, _ = lm.coda(kw, m0, lora=False)
+                    t_flat = t_norm[valid]
+                    tops = [topk_teacher(lm.base.lm_head(t_flat[i:i + CHUNK]), a.kl_topk) for i in range(0, len(t_flat), CHUNK)]
+                    t_v, t_i = torch.cat([v for v, _ in tops]), torch.cat([i for _, i in tops])
+                    del t_norm, t_flat, tops
+                if a.control:
+                    s_norm, _ = lm.coda(kw, lm.core_with_lora(kw, anchor, ckpt=True), lora=True, ckpt=True)
+                else:
+                    ms = lm.passes(kw, anchor, m0, T, ckpt=True)
+                    s_norm, _ = lm.coda(kw, ms[-1], lora=True, ckpt=True)
+                    del ms
+                ce, kl = chunked_losses(lm, s_norm[valid], tgt[valid], t_v, t_i)
+                ((ce + a.lam_kl * kl) * share).backward()
+                stats["ce"] += ce.item() * share
+                stats["kl"] += kl.item() * share
+                del s_norm, ce, kl, kw, anchor, m0
         gn = torch.nn.utils.clip_grad_norm_(list(params.values()), 1.0).item()
         opt.step()
         opt.zero_grad(set_to_none=True)
