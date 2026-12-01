@@ -18,12 +18,12 @@ f() { grep --line-buffered -v -i "Loading weights\|falling back\|batch "; }
 say device; \$E -c "import torch; print(torch.__version__, torch.cuda.device_count(), torch.cuda.get_device_name(0)); import fla, fla.ops.gated_delta_rule; print('fla', fla.__version__)" 2>&1 | tail -3
 say test_model; LOOPER_DEVICE=cuda \$E tests/test_model.py 2>&1 | tail -8
 say test_generate; \$E tests/test_generate.py 2>&1 | tail -6
-TR="--model \$M --traces \$T --t-max 5 --steps 20 --batch 4 --accum 4 --max-len 4608 --max-tokens 4096 --eval-every 100000 --ckpt-every 20 --val 20"
+TR="--model \$M --traces \$T --t-max 5 --steps 30 --batch 4 --accum 4 --max-len 4608 --max-tokens 4096 --eval-every 100000 --ckpt-every 30 --val 20"
 say train plain; \$E -m looper.train \$TR --out $d/plain 2>&1 | f | grep --line-buffered "core\|Error\|done in\|step 0" | cut -c1-200
 tail -1 $d/plain/log.jsonl
 say train anytime; \$E -m looper.train \$TR --anytime --out $d/any 2>&1 | f | grep --line-buffered "core\|Error\|done in" | cut -c1-200
 tail -1 $d/any/log.jsonl | cut -c1-400
-say evalgen; \$E -m looper.evalgen --model \$M --loop $d/any/adapter-20.safetensors --n 4 --steps 3,5 --max-new 512 --batch 12 --depths 1,3 2>&1 | f | tail -4
+say evalgen; \$E -m looper.evalgen --model \$M --loop $d/any/adapter-30.safetensors --n 4 --steps 3,5 --max-new 512 --batch 12 --depths 1,3 2>&1 | f | tail -4
 say done
 EOS
 labjob_file run.sh "$d/run.sh"

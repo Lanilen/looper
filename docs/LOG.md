@@ -248,3 +248,17 @@ the 0.8B, k_loop08t3's traces and adapters in /mnt/md0/loop08/t3. Result in a lo
 - Suspects: fla's Triton kernels on gfx1201 (padding / longer sequences), MIOpen's bf16 conv1d. This blocks the 9B
   trainer on perseus too (PLAN step 3), so it needs debugging before then. Prepared, not submitted: jobs/p_loop08a.sh,
   jobs/p_loop08t3s.sh (perseus versions of the two queued jobs).
+
+## 12-01 ~22:30: ROCm training FIXED; the anytime job moved to perseus
+The user: "Yes, debug it". tests/rocm_diag.py (Windmill 01a230e3), one process per switch, on the R9700:
+- PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (bin/looper-env had set it, as on Kallista): training step 1 gives
+  a NaN gradient (kl 4.97), then "Memory Fault ... faulting addr: 0x0" in a reduce kernel. THE cause.
+- expandable_segments:False: everything clean, fla Triton + MIOpen conv included; no NaN, run-to-run identical.
+  (The first check's NaN/launch failure/MIOpen errors were this fault and its aftermath.)
+- fla off: 2x slower (forward 10.3 vs ~5 s first call, train steps 2-3 s vs 1-1.6 s). The shift-sum conv
+  (LOOPER_SHIFT_CONV) matches MIOpen and is a little faster (forward 0.7 vs 0.9 s).
+- bin/looper-env on ROCm now defaults to expandable segments off + the shift conv (looper 823d309).
+Full check rerun (01a230e6-181b) passes: tests, 30 training steps plain and --anytime, a tiny generated table.
+Speed: ~8 s a step on the R9700 vs ~5.7 on the 4070 Ti (same settings; the Ti is faster for the 0.8B).
+Moved: k_loop08a (cancelled on Kallista) -> p_loop08a 01a230f2-6164 on perseus (loop9b, card r9700). k_loop08t3s
+stays on the Ti (short; runs right after k_loop08t3), so the two run in parallel.
