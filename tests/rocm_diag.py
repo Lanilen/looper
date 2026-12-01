@@ -15,7 +15,8 @@ from looper.train import collate, encode, chunked_losses, topk_teacher, CHUNK
 
 PATH = os.environ.get("LOOPER_MODEL", "/mnt/md0/models/qwen3.5-0.8b")
 TR = os.environ.get("LOOPER_TRACES", "/mnt/md0/loop08/t3/traces.jsonl")
-tag = f"shift_conv={os.environ.get('LOOPER_SHIFT_CONV', '0')} no_fla={os.environ.get('LOOPER_NO_FLA', '0')}"
+tag = (f"shift_conv={os.environ.get('LOOPER_SHIFT_CONV', '0')} no_fla={os.environ.get('LOOPER_NO_FLA', '0')} "
+       f"alloc={os.environ.get('PYTORCH_CUDA_ALLOC_CONF', '')}")
 print(f"[{tag}] gdr={M.torch_chunk_gated_delta_rule.__module__} conv={M.causal_conv1d_fn.__module__}", flush=True)
 items = [json.loads(l) for l in open(TR)][:16]
 base = Qwen3_5ForCausalLM.from_pretrained(PATH, dtype=torch.bfloat16).cuda().eval()
@@ -29,11 +30,11 @@ for r in range(3):
     with torch.no_grad():      # the path depth_curve takes (where the NaN showed): stem + coda at T=1, no mask
         kw, anchor, m0 = lm.stem(x)
         tn, _ = lm.coda(kw, m0, lora=False)
-        lg = base.lm_head(tn).float()
+        m = tgt != -100
+        lg = base.lm_head(tn[m]).float()             # the answer positions only (the vocabulary is 248k)
     torch.cuda.synchronize()
-    m = tgt != -100
-    ce = F.cross_entropy(lg[m], tgt[m]).item()
-    outs.append(lg[valid][:512].cpu())
+    ce = F.cross_entropy(lg, tgt[m]).item()
+    outs.append(lg[:256].cpu())
     del kw, anchor, m0, tn
     print(f"  forward {r}: NaN {int(torch.isnan(lg).sum())}, answer CE {ce:.4f}, {time.time() - t:.1f} s", flush=True)
 print(f"  run-to-run max |diff| {max((outs[0] - o).abs().max().item() for o in outs[1:]):.3g}", flush=True)
