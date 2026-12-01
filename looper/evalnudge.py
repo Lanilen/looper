@@ -22,6 +22,8 @@ def main():
     ap.add_argument("--steps", default="3,16")
     ap.add_argument("--max-new", type=int, default=3072)
     ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--variants", default="", help="comma name prefixes to run after the T_max run (e.g. exit,T2); "
+                    "default all")
     ap.add_argument("--out")
     a = ap.parse_args()
     from transformers import AutoTokenizer, Qwen3_5ForCausalLM
@@ -53,6 +55,9 @@ def main():
             variants.append((f"exit{tau}" + (f"+cd{om}" if om else ""), dict(T=Tm, exit_tau=tau, omega=om)))
     for mo in (0.15, 0.3):
         variants.append((f"T{Tm}+mom{mo}", dict(T=Tm, momentum=mo)))
+    if a.variants:
+        keep = tuple(a.variants.split(","))
+        variants = [(n, k) for n, k in variants if n.startswith(keep)]
     for name, kw in variants:
         stats = {}
         res = run(stats=stats, **kw)

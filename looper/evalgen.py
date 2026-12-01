@@ -35,6 +35,8 @@ def main():
     ap.add_argument("--steps", default="3,16")
     ap.add_argument("--max-new", type=int, default=3072)
     ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--depths", default="", help="loop depths to run, e.g. 1,2,3,4,5,6,7 (default 1..t_max; beyond "
+                    "t_max the last pass slot is reused: extrapolation)")
     ap.add_argument("--out")
     a = ap.parse_args()
     from transformers import AutoTokenizer, Qwen3_5ForCausalLM
@@ -47,7 +49,8 @@ def main():
         base = Qwen3_5ForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to("cuda").eval()
         lm = LoopedQwen35(base, cfg).to("cuda")
         lm.load(path)
-        variants = [("T%d" % T, "loop", T) for T in range(1, cfg.t_max + 1)] if kind == "loop" else [("T1L", "control", 1)]
+        depths = [int(x) for x in a.depths.split(",")] if a.depths else list(range(1, cfg.t_max + 1))
+        variants = [("T%d" % T, "loop", T) for T in depths] if kind == "loop" else [("T1L", "control", 1)]
         for name, mode, T in variants:
             res = generate(lm, tok, items, mode=mode, T=T, max_new=a.max_new, batch=a.batch, seed=7)
             out[name] = table(name, items, res)
