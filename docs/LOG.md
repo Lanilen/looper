@@ -336,3 +336,4 @@ rule, which reproduces d38q8 2/22 and q35q4 0/11): AIME 2, LCB 31, all at the ca
 condition: Qwen/Qwen3.5-9B BF16 download p_dl_q35 01a231ca-a741-c753-0412-9e1b1917e06c (perseus
 /mnt/md0/models/qwen3.5-9b, revision c2022362); /mnt/md0/models/qwen3.8-9b-distill deleted on perseus (50 GB: HF
 safetensors + BF16/Q8_0/Q4_K_M GGUFs) and Kallista (5.5 GB Q4_K_M). Eval answers kept in /mnt/md0/evals/runs/d38q*.
+- 12-02 02:31: p_dl_q35 done: /mnt/md0/models/qwen3.5-9b on perseus, 19.33 GB, 4 shards, 775 tensors (15 MTP), all shards present.
