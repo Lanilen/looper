@@ -68,6 +68,14 @@ def main():
         assert torch.equal(loopcd(m2, m1, 0.0), m2) or (loopcd(m2, m1, 0.0) - m2).abs().max() < 1e-6
         h = loopcd(m2, m1, 0.15)
         assert ((h.pow(2).mean(-1) - m2.pow(2).mean(-1)).abs() < 1e-4).all()
+    # a learned momentum gate at zero, and a fixed momentum of 0, leave the stock model
+    base2 = Qwen3_5ForCausalLM.from_pretrained(PATH, dtype=DT).to(DEV).eval()
+    lm2 = LoopedQwen35(base2, LoopConfig.for_model(n, t_max=5, momentum=True)).to(DEV)
+    with torch.no_grad():
+        for T in (3, 5):
+            diff = (lm2(ids, T=T).float() - ref).abs().max().item()
+            print(f"  learned momentum at zero, T={T}: max |logit - stock| {diff:.3g}")
+            assert diff < (1e-4 if DEV == "cpu" else 5e-2)
     print("all checks passed")
 
 

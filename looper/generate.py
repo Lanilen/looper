@@ -19,7 +19,10 @@ def _prompt_ids(tok, item, thinking):
     return list(p["input_ids"] if hasattr(p, "keys") else p)
 
 
-def _forward(lm, ids, mask, pos2d, caches, mode, T, omega):
+def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_tau=None, stats=None):
+    """Logits for the last position. exit_tau: run T passes but read each token out at the first pass p >= 1 whose
+    step ||m_p - m_{p-1}|| / ||m_p|| is below tau (else the last), nudged by omega if set (LoopCD at the exit); the
+    later passes still run, so their caches stay exact (a quality simulation of a per-token exit)."""
     tm = lm.base.model
     emb = tm.embed_tokens(ids)
     pos = pos2d[None].expand(4, -1, -1)
@@ -39,16 +42,21 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega):
     else:
         for il in range(cs, ce):
             h = lm._layer(il, h, kw, cache=caches[0])
-        ms = [h]
-        S = lm.cfg.slots
-        for p in range(1, T):
-            pi, ri = min(p - 1, S - 1), min(T - 1 - p, S - 1)
-            x = lm.entry(ms[-1], anchor, pi, ri)
-            for k, il in enumerate(range(cs, ce)):
-                x = lm.mixers[k](x, ms[-1], pi, ri)
-                x = lm._layer(il, x, kw, pi=pi, ri=ri, cache=caches[p])
-            ms.append(x)
-        out = loopcd(ms[-1], ms[-2], omega) if omega and T >= 2 else ms[-1]
+        ms = lm.passes(kw, anchor, h, T, caches=caches, momentum=momentum)
+        if exit_tau is not None and T >= 2:
+            steps = torch.stack([((ms[p].float() - ms[p - 1].float()).norm(dim=-1) /
+                                  ms[p].float().norm(dim=-1).clamp_min(1e-6)) for p in range(1, T)])   # (T-1, B, L)
+            settled = steps < exit_tau
+            # the first settled pass (1-based index into ms), else the last
+            first = torch.where(settled.any(0), settled.float().argmax(0) + 1, torch.full_like(steps[0], T - 1).long())
+            cand = torch.stack([loopcd(ms[p], ms[p - 1], omega) if omega else ms[p] for p in range(1, T)])
+            idx = (first - 1)[None, ..., None].expand(1, *cand.shape[1:])
+            out = cand.gather(0, idx)[0]
+            if stats is not None:
+                stats.setdefault("exit", []).extend((first[:, -1] + 1).tolist())   # passes used, last position
+                stats.setdefault("steps", []).append(steps[:, :, -1].float().cpu())
+        else:
+            out = loopcd(ms[-1], ms[-2], omega) if omega and T >= 2 else ms[-1]
         coda_lora = T > 1
     for il in range(ce, len(tm.layers)):
         out = lm._layer(il, out, kw, coda=coda_lora, cache=caches[0])
@@ -72,7 +80,7 @@ def _sample(logits, temp, top_p, top_k, gen):
 
 @torch.no_grad()
 def generate(lm, tok, items, mode="loop", T=1, omega=0.0, thinking=True, max_new=4096, batch=16,
-             temp=0.6, top_p=0.95, top_k=20, seed=0, device="cuda", log=None):
+             temp=0.6, top_p=0.95, top_k=20, seed=0, device="cuda", log=None, momentum=0.0, exit_tau=None, stats=None):
     lm.eval()
     end = tok.convert_tokens_to_ids("<|im_end|>")
     think_end = tok.convert_tokens_to_ids("</think>")
@@ -94,7 +102,7 @@ def generate(lm, tok, items, mode="loop", T=1, omega=0.0, thinking=True, max_new
         gen = torch.Generator(device=device).manual_seed(seed + b0)
         outs = [[] for _ in range(B)]
         done = torch.zeros(B, dtype=torch.bool, device=device)
-        logits = _forward(lm, ids, mask, pos, caches, mode, T, omega)
+        logits = _forward(lm, ids, mask, pos, caches, mode, T, omega, momentum, exit_tau, None)
         last_pos = pos[:, -1]
         for step in range(max_new):
             nxt = _sample(logits, temp, top_p, top_k, gen)
@@ -107,7 +115,12 @@ def generate(lm, tok, items, mode="loop", T=1, omega=0.0, thinking=True, max_new
                 break
             mask = torch.cat([mask, torch.ones(B, 1, dtype=mask.dtype, device=device)], -1)
             last_pos = last_pos + 1
-            logits = _forward(lm, nxt[:, None], mask, last_pos[:, None], caches, mode, T, omega)
+            live = ~done
+            st = {} if stats is not None else None
+            logits = _forward(lm, nxt[:, None], mask, last_pos[:, None], caches, mode, T, omega, momentum, exit_tau, st)
+            if st and "exit" in st:
+                stats.setdefault("exit", []).extend(e for e, l in zip(st["exit"], live.tolist()) if l)
+                stats.setdefault("steps", []).append(st["steps"][0][:, live.cpu()])
         for it, o in zip(chunk, outs):
             text = tok.decode(o, skip_special_tokens=False)
             think = o.index(think_end) if think_end in o else (len(o) if thinking else 0)

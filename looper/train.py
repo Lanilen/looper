@@ -140,6 +140,7 @@ def main():
     ap.add_argument("--ckpt-every", type=int, default=500)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--momentum", action="store_true", help="a learned per-pass over-relaxation gate (zero init)")
     ap.add_argument("--traces", help="train on self-distilled traces (looper.traces) instead of the direct tasks")
     ap.add_argument("--control", action="store_true",
                     help="no loop: the same LoRA on the core (once) and the coda at depth 1, to separate fine-tuning from depth")
@@ -152,7 +153,7 @@ def main():
     dev = a.device
     tok = AutoTokenizer.from_pretrained(a.model)
     base = Qwen3_5ForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to(dev)
-    cfg = LoopConfig.for_model(base.config.num_hidden_layers, t_max=a.t_max)
+    cfg = LoopConfig.for_model(base.config.num_hidden_layers, t_max=a.t_max, momentum=a.momentum)
     lm = LoopedQwen35(base, cfg).to(dev)
     lm.train()
     base.eval()   # no dropout in the frozen model

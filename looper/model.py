@@ -44,6 +44,7 @@ class LoopConfig:
     lora_rank: int = 16
     lora_alpha: float = 32.0
     coda_lora_layers: int = 6
+    momentum: bool = False      # a learned per-pass over-relaxation gate (zero init = no momentum)
 
     @property
     def slots(self) -> int:
@@ -167,6 +168,10 @@ class LoopedQwen35(nn.Module):
         assert cfg.core_start < cfg.core_end <= len(tm.layers)
         self.entry = WorkspaceEntry(d, cfg.entry_rank, cfg.slots)
         self.mixers = nn.ModuleList(Mixer(d, cfg.mixer_rank, cfg.slots) for _ in range(cfg.core_start, cfg.core_end))
+        if cfg.momentum:
+            # pass p starts from m_{p-1} + w (m_{p-1} - m_{p-2}) (m_{-1} = the anchor), w = base + per-slot rows
+            self.mom_base = nn.Parameter(torch.zeros(d))
+            self.mom_pass = nn.Parameter(torch.zeros(cfg.slots, d))
         coda_end = cfg.core_end + cfg.coda_lora_layers
         self.loras = nn.ModuleDict()
         for il in list(range(cfg.core_start, cfg.core_end)) + list(range(cfg.core_end, coda_end)):
@@ -235,16 +240,29 @@ class LoopedQwen35(nn.Module):
             h = self._layer(il, h, kw)
         return kw, anchor, h
 
-    def passes(self, kw, anchor, m0, T, ckpt=False):
-        """Passes 1..T-1 from the stem: [m0, m1, ..., m_{T-1}]."""
+    def passes(self, kw, anchor, m0, T, ckpt=False, caches=None, momentum=0.0, rem_as=None):
+        """Passes 1..T-1 from the stem: [m0, m1, ..., m_{T-1}] (the passes' own outputs, never nudged).
+
+        caches: one per pass (caches[p] for pass p) when generating. momentum: a fixed over-relaxation at every
+        transition (inference only, rms-matched like LoopCD); a learned one (cfg.momentum) applies by itself.
+        rem_as: the total passes the slot index "remaining" assumes (default T; an exit runs as if t_max)."""
         cfg, S = self.cfg, self.cfg.slots
+        total = rem_as or T
         ms = [m0]
         for p in range(1, T):
-            pi, ri = min(p - 1, S - 1), min(T - 1 - p, S - 1)
-            x = self.entry(ms[-1], anchor, pi, ri)
+            pi, ri = min(p - 1, S - 1), min(max(total - 1 - p, 0), S - 1)
+            prev, before = ms[-1], (ms[-2] if len(ms) >= 2 else anchor)
+            if cfg.momentum:
+                w = self.mom_base + self.mom_pass[pi]
+                start = (prev.float() + w * (prev.float() - before.float())).to(prev.dtype)
+            elif momentum:
+                start = loopcd(prev, before, momentum)
+            else:
+                start = prev
+            x = self.entry(start, anchor, pi, ri)
             for k, il in enumerate(range(cfg.core_start, cfg.core_end)):
-                x = self.mixers[k](x, ms[-1], pi, ri)
-                x = self._layer(il, x, kw, pi=pi, ri=ri, ckpt=ckpt)
+                x = self.mixers[k](x, start, pi, ri)
+                x = self._layer(il, x, kw, pi=pi, ri=ri, ckpt=ckpt, cache=caches[p] if caches else None)
             ms.append(x)
         return ms
 
