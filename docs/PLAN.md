@@ -71,3 +71,15 @@ without MTP. The win has to come from fewer thinking tokens and an early exit ke
   trajectory each cycle, before an n-gram detector fires.
 - Knob: more passes, a larger nudge, or a perturbed workspace re-entry (change the computation, not just sampling).
 - Data: the baselines' cap hits (flagged by repetition in their tails), replayed under each nudge with a trained adapter.
+
+## Queued: more per-loop adaptability (the user 12-01, after the 0.8B answers the current questions)
+"A per-loop low-rank offset, or a loop-conditioned scale/bias (FiLM or AdaLN-style)?" What the adapter already has,
+per pass (slot) and per passes-remaining: a per-channel scale on each core layer's input (Mixer dk: x + dk*x), a gate on
+a low-rank delta from the previous pass (Mixer g), entry gates, and a diagonal scale inside each shared LoRA's rank
+space (1 + pass_delta + rem_delta). Missing: (1) a per-pass shift/bias (a loop embedding, like Vnswz's e_k);
+(2) AdaLN inside the frozen blocks: per pass a scale and shift on input_layernorm and post_attention_layernorm of each
+core layer (zero init = identity; 0.8B: 2 x 2 x 1,024 x 8 layers x 4 passes = 131k params); (3) independent low-rank
+LoRA per pass instead of shared A/B with a diagonal. Test: on the same traces, arms (2) and (2)+(1) against today's
+adapter AND a no-loop control with the same added parameters (otherwise extra capacity reads as a loop gain); judge by
+the depth curve, the per-pass step norms (do the passes converge and differ?) and accuracy at equal compute. Do it
+after the anytime arm: the deep passes may be undertrained (sampled least) rather than short of capacity.
