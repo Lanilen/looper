@@ -176,6 +176,10 @@ def main():
     ap.add_argument("--ckpt-every", type=int, default=500)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--anytime", action="store_true", help="CE + KL at every depth 2..T and a monotone margin "
+                    "(each depth's CE below (1 - mono_rel) x the one before; depth 1 = stock): every pass a valid exit")
+    ap.add_argument("--lam-mono", type=float, default=0.8)
+    ap.add_argument("--mono-rel", type=float, default=0.02)
     ap.add_argument("--momentum", action="store_true", help="a learned per-pass over-relaxation gate (zero init)")
     ap.add_argument("--traces", help="train on self-distilled traces (looper.traces) instead of the direct tasks")
     ap.add_argument("--control", action="store_true",
@@ -236,28 +240,53 @@ def main():
             for sub in split_tokens(batch, a.max_tokens):
                 share = len(sub) / len(batch) / a.accum
                 x, tgt, valid = collate(sub, pad, dev)
+                tg = tgt[valid]
                 with torch.no_grad():
                     kw, anchor, m0 = lm.stem(x)
                     t_norm, _ = lm.coda(kw, m0, lora=False)
                     t_flat = t_norm[valid]
-                    tops = [topk_teacher(lm.base.lm_head(t_flat[i:i + CHUNK]), a.kl_topk) for i in range(0, len(t_flat), CHUNK)]
+                    tops, ce0 = [], 0.0
+                    for i in range(0, len(t_flat), CHUNK):
+                        lg = lm.base.lm_head(t_flat[i:i + CHUNK])
+                        tops.append(topk_teacher(lg, a.kl_topk))
+                        ce0 += F.cross_entropy(lg.float(), tg[i:i + CHUNK], ignore_index=-100, reduction="sum")
+                    ce0 = ce0 / (tg != -100).sum().clamp_min(1)          # the stock model's CE (depth 1)
                     t_v, t_i = torch.cat([v for v, _ in tops]), torch.cat([i for _, i in tops])
                     del t_norm, t_flat, tops
                 if a.control:
                     s_norm, _ = lm.coda(kw, lm.core_with_lora(kw, anchor, ckpt=True), lora=True, ckpt=True)
+                    ce, kl = chunked_losses(lm, s_norm[valid], tg, t_v, t_i)
+                    loss = ce + a.lam_kl * kl
+                elif a.anytime:
+                    # every depth 2..T is a readout (the earlier ones with passes still to come: the exit's view);
+                    # each must beat the one before by mono_rel of its CE (depth 1 = the stock model)
+                    ms = lm.passes(kw, anchor, m0, T, ckpt=True)
+                    loss, prev, ces = 0.0, ce0, []
+                    for p_ in range(1, T):
+                        s_norm, _ = lm.coda(kw, ms[p_], lora=True, ckpt=True)
+                        ce_p, kl_p = chunked_losses(lm, s_norm[valid], tg, t_v, t_i)
+                        loss = loss + (ce_p + a.lam_kl * kl_p) / (T - 1)
+                        loss = loss + a.lam_mono * F.relu(ce_p - (1 - a.mono_rel) * prev)
+                        prev = ce_p
+                        ces.append(round(ce_p.item(), 4))
+                    stats.setdefault("ce_d", []).append([round(ce0.item(), 4)] + ces)
+                    ce, kl = ce_p, kl_p
+                    del ms
                 else:
                     ms = lm.passes(kw, anchor, m0, T, ckpt=True)
                     s_norm, _ = lm.coda(kw, ms[-1], lora=True, ckpt=True)
                     del ms
-                ce, kl = chunked_losses(lm, s_norm[valid], tgt[valid], t_v, t_i)
-                ((ce + a.lam_kl * kl) * share).backward()
+                    ce, kl = chunked_losses(lm, s_norm[valid], tg, t_v, t_i)
+                    loss = ce + a.lam_kl * kl
+                (loss * share).backward()
                 stats["ce"] += ce.item() * share
                 stats["kl"] += kl.item() * share
-                del s_norm, ce, kl, kw, anchor, m0
+                del s_norm, ce, kl, kw, anchor, m0, loss
         gn = torch.nn.utils.clip_grad_norm_(list(params.values()), 1.0).item()
         opt.step()
         opt.zero_grad(set_to_none=True)
         rec = {"step": step, "ce": round(stats["ce"], 4), "kl": round(stats["kl"], 5), "T": stats["T"],
+               **({"ce_d": stats["ce_d"]} if "ce_d" in stats else {}),
                "gnorm": round(gn, 3), "lr_f": round(f, 4), "s": round(time.time() - t0, 1),
                "mem_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if dev == "cuda" else None}
         log.write(json.dumps(rec) + "\n")
