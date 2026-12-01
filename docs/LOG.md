@@ -311,3 +311,20 @@ Momentum adapter's table (150 tasks, strict / loose): stock T1 14.0 / 27.3% (hal
 cut-off answer's lucky last number), T2 35.3 / 42.7, T3 38.7 / 47.3, T4 36.0 / 47.3, T5 36.0 / 43.3; path 0% strict
 at every depth. Learned weights stay near zero: per transition mean w 0.008 / 0.007 / 0.008 / 0.006 (|w| <= 0.063):
 training did not want momentum. The plain loop and control get strict numbers from k_loop08t3s.
+
+## 12-02: k_loop08t3s done: the old thinking table, strict
+Same 150 old-puzzle tasks, strict / loose: stock T1 14.0 / 29.3%, loop T2 34.0 / 46.7, T3 36.7 / 47.3, T4 36.0 / 45.3,
+T5 37.3 / 48.0, no-loop control 42.0 / 47.3; path 0% strict everywhere. Strict, the control leads the loop by ~5 points
+(machine 52 vs 32-40); still the shortcut-ridden set, so background only.
+
+## 12-02: the nudges requeued on trusted math (the user: "the nudges probably never had a chance when the shortcuts
+were the path. Let's requeue the nudges with proper tests")
+The doubling momentum and the Aitken readout had only ever been in p_loop08a's nudge stage, cancelled before it ran.
+looper.evalnudge now takes --source (bench sources) and compares every variant item by item with plain T5 on the
+same items (right only with the variant / only at T5, exact two-sided sign test: the variants share most answers, so
+the paired test sees far smaller effects than two separate accuracies); LOOPER_DEVICE=cpu dry run (4 items, 24 tokens)
+ran end to end. jobs/wait.sh takes a check count (default 12 h).
+Job p_nudge_bench 01a231b9-b613-41ff-24c3-bbec468c61c0 (perseus): waits, holding no card, for p_think_bench's loop
+adapter, then on an R9700 runs 12 variants on the same 300 GSM8K test + 238 MATH-500 items as p_think_bench's table:
+T5, T3+cd0.15, T5+cd0.15, exits at two step thresholds (plain, +cd0.15, +aitken0.3), T5+mom0.15, T5+dbl0.15,
+T5+aitken0.3; then looper.uncapped. Estimate ~40-80 min a variant (the Ti did 90 items in ~9 min a variant).

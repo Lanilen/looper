@@ -2,9 +2,13 @@
   readout at a fixed depth with LoopCD (omega 0 / 0.15 / 0.3 at T3, T5),
   a simulated per-token exit (read out at the first pass whose step is under tau, nudged or not; tau from the
   adapter's own step distribution), and fixed momentum at every transition (inference only).
-  python -m looper.evalnudge --model DIR --loop A.safetensors [--n 30] [--steps 3,16] [--out F.json]
+  python -m looper.evalnudge --model DIR --loop A.safetensors [--n 30] [--steps 3,16] [--source gsm8k:test+math500]
+      [--variants exit,T5+dbl] [--out F.json]
+Every variant is also compared item by item with the plain T_max run on the same items: right only with the variant
+vs right only without it, and an exact two-sided sign test on those counts (12-02: paired, since the variants share
+items and most of their answers).
 """
-import argparse, json, statistics as st
+import argparse, json, math, os, statistics as st
 
 import torch
 
@@ -12,6 +16,16 @@ from looper.model import LoopConfig, LoopedQwen35
 from looper import tasks as T_
 from looper.generate import generate
 from looper.evalgen import table
+from looper import bench
+
+
+def paired(rows, base):
+    """(won, lost, p): items right only with the variant, only with the base, exact two-sided sign test."""
+    w = sum(r["ok"] and not b["ok"] for r, b in zip(rows, base))
+    l = sum(b["ok"] and not r["ok"] for r, b in zip(rows, base))
+    n = w + l
+    p = min(1.0, 2 * sum(math.comb(n, k) for k in range(min(w, l) + 1)) / 2 ** n) if n else 1.0
+    return w, l, p
 
 
 def main():
@@ -24,22 +38,31 @@ def main():
     ap.add_argument("--batch", type=int, default=32)
     ap.add_argument("--variants", default="", help="comma name prefixes to run after the T_max run (e.g. exit,T2); "
                     "default all")
+    ap.add_argument("--source", default="tasks", help="tasks (our puzzles, --n a task) or looper.bench sources joined "
+                    "by + (gsm8k:test, math500, bbh_track; --n items per source, 0 = every one)")
     ap.add_argument("--out")
     a = ap.parse_args()
     from transformers import AutoTokenizer, Qwen3_5ForCausalLM
     tok = AutoTokenizer.from_pretrained(a.model)
-    items = T_.build(a.n, T_.SPLITS["test"] + 9, tuple(int(x) for x in a.steps.split(",")))
+    if a.source == "tasks":
+        items, check = T_.build(a.n, T_.SPLITS["test"] + 9, tuple(int(x) for x in a.steps.split(","))), None
+    else:
+        items, check = [], bench.check
+        for src in a.source.split("+"):
+            items += bench.load(src, a.n)
     cfg = LoopConfig(**json.load(open(a.loop.rsplit(".", 1)[0] + ".json")))
-    base = Qwen3_5ForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to("cuda").eval()
-    lm = LoopedQwen35(base, cfg).to("cuda")
+    dev = os.environ.get("LOOPER_DEVICE", "cuda")      # cpu: a dry run (small --n / --max-new)
+    base = Qwen3_5ForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to(dev).eval()
+    lm = LoopedQwen35(base, cfg).to(dev)
     lm.load(a.loop)
     Tm = cfg.t_max
-    run = lambda **k: generate(lm, tok, items, mode="loop", max_new=a.max_new, batch=a.batch, seed=11, **k)
+    run = lambda **k: generate(lm, tok, items, mode="loop", max_new=a.max_new, batch=a.batch, seed=11, device=dev, **k)
     out = {}
     # the step distribution at T_max (never exits: tau 0)
     stats = {}
     res = run(T=Tm, exit_tau=0.0, stats=stats)
-    out[f"T{Tm}"] = table(f"T{Tm}", items, res)
+    out[f"T{Tm}"] = table(f"T{Tm}", items, res, check)
+    base_rows = out[f"T{Tm}"]["rows"]
     steps = torch.cat(stats["steps"], 1)   # (T-1, tokens)
     qs = {p + 2: [round(float(steps[p].quantile(q)), 4) for q in (0.1, 0.25, 0.5, 0.75, 0.9)] for p in range(steps.shape[0])}
     print("  step ||m_p - m_p-1|| / ||m_p|| quantiles (10/25/50/75/90%) by passes used:", json.dumps(qs), flush=True)
@@ -69,10 +92,13 @@ def main():
     for name, kw in variants:
         stats = {}
         res = run(stats=stats, **kw)
-        r = table(name, items, res)
+        r = table(name, items, res, check)
         if "exit" in stats:
             r["passes_mean"] = st.mean(stats["exit"])
             print(f"      passes used per token: mean {r['passes_mean']:.2f}", flush=True)
+        w, l, p = paired(r["rows"], base_rows)
+        r["vs_base"] = {"won": w, "lost": l, "p": p}
+        print(f"      vs T{Tm}: right only here {w}, only at T{Tm} {l}, sign test p {p:.3f}", flush=True)
         out[name] = r
     if a.out:
         json.dump(out, open(a.out, "w"), indent=1)

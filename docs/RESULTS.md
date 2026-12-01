@@ -56,7 +56,8 @@ By task length (3-5 up to 14-16 steps, beyond the training range), loop and cont
 
 ### Thinking on (k_loop08t3)
 Trained on 461 self-distilled shortest-correct traces (3-7 steps), 400 steps. Generated on 150 test tasks (3-8 steps),
-4,096-token cap. **Loose scoring** (a strict re-score, k_loop08t3s, is queued).
+4,096-token cap. Loose scoring in the table; strict (k_loop08t3s, 12-02): stock 14.0%, T2 34.0, T3 36.7, T4 36.0, T5
+37.3, control 42.0.
 
 | | accuracy | median thinking | cut at cap |
 |---|---|---|---|
@@ -67,9 +68,10 @@ Trained on 461 self-distilled shortest-correct traces (3-7 steps), 400 steps. Ge
 | loop T5 | 45.3% | 1,567 | 65 |
 | no-loop control | 47.3% | 1,215 | 61 |
 
-Pending on the same traces: the nudge/exit tests (LoopCD readout, simulated exit, fixed and learned momentum), and
-k_loop08a: the every-depth ("anytime") loss, depths 6-7, the doubling momentum schedule and the per-token adjusted
-(Aitken) nudge.
+Nudges on these puzzles (loose, n=90) were all within noise, and learned momentum stayed near zero (~0.007); with the
+shortcuts they could hardly show. Requeued on GSM8K + MATH-500 with a paired sign test against plain T5
+(p_nudge_bench, after p_think_bench): LoopCD readout, simulated exits, fixed and doubling momentum, Aitken readout.
+The anytime arm and depths 6-7 wait for a rerun on the new data.
 
 ## Prior art: Vnswz/Qwen3.8-9B-Loop6-Adapter (read 12-01)
 QLoRA-style (frozen Q4_K_S weights repacked to int4), a 24-of-32-layer core, 1-6 passes, per-pass rank-8 LoRA, 200
