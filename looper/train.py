@@ -20,6 +20,8 @@ from looper import tasks as T_
 
 
 def encode(tok, item, max_len):
+    if "prompt_ids" in item:   # a self-distilled trace: the prompt as rendered, the stock model's own tokens after it
+        return (item["prompt_ids"] + item["gen_ids"])[:max_len], len(item["prompt_ids"])
     msgs = [{"role": "user", "content": item["prompt"]}]
     p = tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=False, tokenize=True)
     p = list(p["input_ids"] if hasattr(p, "keys") else p)
@@ -138,6 +140,7 @@ def main():
     ap.add_argument("--ckpt-every", type=int, default=500)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--traces", help="train on self-distilled traces (looper.traces) instead of the direct tasks")
     ap.add_argument("--control", action="store_true",
                     help="no loop: the same LoRA on the core (once) and the coda at depth 1, to separate fine-tuning from depth")
     a = ap.parse_args()
@@ -154,7 +157,7 @@ def main():
     lm.train()
     base.eval()   # no dropout in the frozen model
     sr = tuple(int(x) for x in a.steps_range.split(","))
-    train = T_.build(a.tasks, T_.SPLITS["train"], sr)
+    train = [json.loads(l) for l in open(a.traces)] if a.traces else T_.build(a.tasks, T_.SPLITS["train"], sr)
     val = T_.build(a.val, T_.SPLITS["val"], sr)
     weights = [float(x) for x in a.depth_weights.split(",")] if a.depth_weights else None
 

@@ -1,0 +1,61 @@
+"""Accuracy and thinking length from generated answers, by depth: a loop adapter at T = 1..t_max (T=1 = the stock
+model) and a no-loop control adapter, on test-split tasks with thinking on.
+
+  python -m looper.evalgen --model DIR --loop A.safetensors [--control C.safetensors] [--n 50] [--steps 3,16]
+"""
+import argparse, json, statistics as st
+
+import torch
+
+from looper.model import LoopConfig, LoopedQwen35
+from looper import tasks as T_
+from looper.generate import generate, final_answer
+
+
+def table(name, items, res):
+    ok = [final_answer(r["text"]) == it["answer"] for it, r in zip(items, res)]
+    th = [r["think_tokens"] for r in res]
+    cut = sum(r["finish"] == "length" for r in res)
+    by = {}
+    for it, o in zip(items, ok):
+        by.setdefault(it["task"], []).append(o)
+    line = (f"  {name:9s} acc {100 * sum(ok) / len(ok):5.1f}% | thinking mean {st.mean(th):6.0f} median {st.median(th):6.0f}"
+            f" | cut {cut:3d} | " + " ".join(f"{t} {100 * sum(v) / len(v):4.1f}" for t, v in sorted(by.items())))
+    print(line, flush=True)
+    return {"acc": sum(ok) / len(ok), "think_mean": st.mean(th), "think_median": st.median(th), "cut": cut,
+            "by_task": {t: sum(v) / len(v) for t, v in by.items()}}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--loop", required=True)
+    ap.add_argument("--control")
+    ap.add_argument("--n", type=int, default=50, help="items per task")
+    ap.add_argument("--steps", default="3,16")
+    ap.add_argument("--max-new", type=int, default=3072)
+    ap.add_argument("--batch", type=int, default=32)
+    ap.add_argument("--out")
+    a = ap.parse_args()
+    from transformers import AutoTokenizer, Qwen3_5ForCausalLM
+    tok = AutoTokenizer.from_pretrained(a.model)
+    items = T_.build(a.n, T_.SPLITS["test"] + 5, tuple(int(x) for x in a.steps.split(",")))
+    out = {}
+    runs = [(a.loop, "loop")] + ([(a.control, "control")] if a.control else [])
+    for path, kind in runs:
+        cfg = LoopConfig(**json.load(open(path.rsplit(".", 1)[0] + ".json")))
+        base = Qwen3_5ForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to("cuda").eval()
+        lm = LoopedQwen35(base, cfg).to("cuda")
+        lm.load(path)
+        variants = [("T%d" % T, "loop", T) for T in range(1, cfg.t_max + 1)] if kind == "loop" else [("T1L", "control", 1)]
+        for name, mode, T in variants:
+            res = generate(lm, tok, items, mode=mode, T=T, max_new=a.max_new, batch=a.batch, seed=7)
+            out[name] = table(name, items, res)
+        del lm, base
+        torch.cuda.empty_cache()
+    if a.out:
+        json.dump(out, open(a.out, "w"), indent=1)
+
+
+if __name__ == "__main__":
+    main()

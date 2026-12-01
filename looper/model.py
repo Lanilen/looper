@@ -210,7 +210,7 @@ class LoopedQwen35(nn.Module):
         pe = tm.rotary_emb(emb, pos)
         return emb, {"pe": pe, "masks": masks, "text_pos": text_pos}
 
-    def _layer(self, il, h, kw, pi=None, ri=None, coda=False, ckpt=False):
+    def _layer(self, il, h, kw, pi=None, ri=None, coda=False, ckpt=False, cache=None):
         layer = self.base.model.layers[il]
 
         def run(x):
@@ -218,7 +218,7 @@ class LoopedQwen35(nn.Module):
             c.pi, c.ri, c.coda = pi, ri, coda
             try:
                 return layer(x, position_embeddings=kw["pe"], attention_mask=kw["masks"][self.layer_types[il]],
-                             position_ids=kw["text_pos"], cache=None, use_cache=False)
+                             position_ids=kw["text_pos"], cache=cache, use_cache=cache is not None)
             finally:
                 c.pi = c.ri = None
                 c.coda = False
