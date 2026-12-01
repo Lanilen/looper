@@ -13,17 +13,27 @@ from looper.generate import generate, final_answer
 
 
 def table(name, items, res):
-    ok = [final_answer(r["text"]) == it["answer"] for it, r in zip(items, res)]
+    """acc: strict, an answer counts only if the model finished (stop) and closed its thinking; acc_loose: the last
+    integer of whatever was written (a truncated answer's last number can match by luck: the answer spaces are small).
+    rows: per item (task, steps, answer, got, finish, thinking tokens) for later analysis."""
+    got = [final_answer(r["text"]) for r in res]
+    done = [r["finish"] == "stop" and "</think>" in r["text"] for r in res]
+    loose = [g == it["answer"] for g, it in zip(got, items)]
+    ok = [l and d for l, d in zip(loose, done)]
     th = [r["think_tokens"] for r in res]
     cut = sum(r["finish"] == "length" for r in res)
     by = {}
     for it, o in zip(items, ok):
         by.setdefault(it["task"], []).append(o)
-    line = (f"  {name:9s} acc {100 * sum(ok) / len(ok):5.1f}% | thinking mean {st.mean(th):6.0f} median {st.median(th):6.0f}"
-            f" | cut {cut:3d} | " + " ".join(f"{t} {100 * sum(v) / len(v):4.1f}" for t, v in sorted(by.items())))
+    line = (f"  {name:9s} acc {100 * sum(ok) / len(ok):5.1f}% (loose {100 * sum(loose) / len(loose):5.1f}%) | thinking mean "
+            f"{st.mean(th):6.0f} median {st.median(th):6.0f} | cut {cut:3d} | "
+            + " ".join(f"{t} {100 * sum(v) / len(v):4.1f}" for t, v in sorted(by.items())))
     print(line, flush=True)
-    return {"acc": sum(ok) / len(ok), "think_mean": st.mean(th), "think_median": st.median(th), "cut": cut,
-            "by_task": {t: sum(v) / len(v) for t, v in by.items()}}
+    rows = [{"task": it["task"], "steps": it.get("steps"), "answer": it["answer"], "got": g, "finish": r["finish"],
+             "think": r["think_tokens"], "tokens": r["tokens"]} for it, r, g in zip(items, res, got)]
+    return {"acc": sum(ok) / len(ok), "acc_loose": sum(loose) / len(loose), "think_mean": st.mean(th),
+            "think_median": st.median(th), "cut": cut, "by_task": {t: sum(v) / len(v) for t, v in by.items()},
+            "rows": rows}
 
 
 def main():
