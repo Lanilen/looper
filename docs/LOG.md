@@ -234,3 +234,17 @@ code answers are far shorter: solved ones 4.3k tokens mean vs 17.2k).
 ## 12-01: notes moved into the looper repo
 The user: "consolidate into one location and split results". docs/ (RESULTS, PLAN, LOG, PORT), eval/ (the AIME/LCB
 harness), jobs/ (every job script, sub.sh, wait.sh). ~/ClaudeCode/looped-9b is a link here.
+
+## 12-01 ~21:45: ROCm check on an R9700 FAILED (p_loop_check 01a230c6-cdd8): the 0.8B jobs stay on the Ti
+The user: "move the queued 0.8B jobs to perseus" / "test that it runs first before changing the queue". Set up:
+looper synced to perseus, ~/venvs/loop (torch 2.15.0+rocm7.14, transformers 5.24.1, fla 0.6.0 on triton-rocm 3.9.0,
+Windmill 01a230c3), bin/looper-env (the granted card only: ROCR_VISIBLE_DEVICES from CARD_PCI_0 + rocm-hide-gpus),
+the 0.8B, k_loop08t3's traces and adapters in /mnt/md0/loop08/t3. Result in a loop9b grant (card r9700):
+- passes: the device and fla import; tests/test_model.py on the GPU (stock logits at T=1, untrained adapter at every
+  T, gradients, save/load, momentum at zero); tests/test_generate.py (cached decoding matches HF's).
+- fails: the batched, padded depth curve gives NaN CE on the stock path at step 0 while T1L (the same stock math at
+  init) gives 2.42, so a kernel returns NaN intermittently; then training dies with hipErrorLaunchFailure (a GPU fault),
+  and in a fresh process MIOpen fails on the DeltaNet short conv (naive_conv_..._ushort = bf16 conv1d).
+- Suspects: fla's Triton kernels on gfx1201 (padding / longer sequences), MIOpen's bf16 conv1d. This blocks the 9B
+  trainer on perseus too (PLAN step 3), so it needs debugging before then. Prepared, not submitted: jobs/p_loop08a.sh,
+  jobs/p_loop08t3s.sh (perseus versions of the two queued jobs).
