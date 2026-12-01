@@ -13,8 +13,9 @@ Current conclusions first; the tables below them; the full dated record in [LOG.
   come from the fine-tune. The 9B, trained on self-distilled thinking traces, is the real test (not started).
 - **Thinking gets shorter, accuracy goes up on the 0.8B, but the control does it too** (stock median thinking 4,096 =
   the cap, ~1.2-2.3k after training on the shortest correct traces).
-- **Base for the 9B: stock Qwen3.5-9B, pending one check.** The Qwen3.8 distill ties it on AIME and is 9 points worse
-  on LiveCodeBench; if the distill Q4 baseline confirms, download Qwen/Qwen3.5-9B BF16 and delete the distill.
+- **Base for the 9B: stock Qwen3.5-9B (decided 12-02).** At the same Q4 the Qwen3.8 distill is 8 points worse on AIME
+  (52.5 vs 60.8%) and 12 on LiveCodeBench (40.6 vs 52.6%), with 31 LCB doomloops (none right) vs 11. Qwen/Qwen3.5-9B
+  BF16 downloading to perseus; the distill deleted (its eval answers kept).
 - **On AIME the cap decides the score:** nearly every answer that finishes inside 32k tokens is right. So shorter
   thinking would be accuracy directly, if the loop can shorten it.
 - **Past 5 passes looks worthless on the only curve we have** (Vnswz's adapter): each pass gains half the previous one;
@@ -30,7 +31,7 @@ samples. LiveCodeBench v6: 175 problems x 1. Answers with full thinking: perseus
 |---|---|---|---|---|---|
 | Qwen3.8 distill Q8_0 (d38q8) | 72/120 = 60.0% | 28,568 / 49 | 76/175 = 43.4% | 37/43, 27/52, 12/80 | 11,800 / 53 |
 | stock Qwen3.5 UD-Q4_K_XL (q35q4) | 73/120 = 60.8% | 28,080 / 46 | 92/175 = 52.6% | 40/43, 36/52, 16/80 | 30,195 / 82 |
-| Qwen3.8 distill Q4_K_M (d38q4) | running | | | | |
+| Qwen3.8 distill Q4_K_M (d38q4) | 63/120 = 52.5% | 31,320 / 56 | 71/175 = 40.6% | 40/43, 24/52, 7/80 | 13,756 / 61 |
 
 On the answers that finished in both runs:
 
@@ -40,7 +41,7 @@ On the answers that finished in both runs:
 | stock 3.5 Q4 | 59/60 = 98.3% | 75/83 = 90.4% (median 11,463 tokens) |
 
 The distill under-thinks code: short and wrong more often. Doomloops (the last quarter of the thinking mostly
-repeating earlier text): distill AIME 2, LCB 22 (none right); stock AIME 0, LCB 11 (4 still right). Most cap hits are
+repeating earlier text): distill Q8 AIME 2, LCB 22 (none right); distill Q4 AIME 2, LCB 31 (none right); stock AIME 0, LCB 11 (4 still right). Most cap hits are
 long thinking, not loops.
 
 ## 0.8B (Qwen3.5-0.8B, core layers 8-15, on the 4070 Ti)

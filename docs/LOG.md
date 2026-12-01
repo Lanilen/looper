@@ -328,3 +328,11 @@ Job p_nudge_bench 01a231b9-b613-41ff-24c3-bbec468c61c0 (perseus): waits, holding
 adapter, then on an R9700 runs 12 variants on the same 300 GSM8K test + 238 MATH-500 items as p_think_bench's table:
 T5, T3+cd0.15, T5+cd0.15, exits at two step thresholds (plain, +cd0.15, +aitken0.3), T5+mom0.15, T5+dbl0.15,
 T5+aitken0.3; then looper.uncapped. Estimate ~40-80 min a variant (the Ti did 90 items in ~9 min a variant).
+
+## 12-02: d38q4 done: the distill loses at Q4 too; base = stock Qwen3.5-9B
+Qwen3.8 distill Q4_K_M: AIME 63/120 = 52.5% (median 31,320 tokens, 56 cut), LCB 71/175 = 40.6% (easy 40/43, medium
+24/52, hard 7/80; 61 cut). Stock 3.5 UD-Q4_K_XL: 60.8% / 52.6%. Doomloops (tail >50% repeated 64-char chunks, the 12-01
+rule, which reproduces d38q8 2/22 and q35q4 0/11): AIME 2, LCB 31, all at the cap, none right. Per the user's 12-01
+condition: Qwen/Qwen3.5-9B BF16 download p_dl_q35 01a231ca-a741-c753-0412-9e1b1917e06c (perseus
+/mnt/md0/models/qwen3.5-9b, revision c2022362); /mnt/md0/models/qwen3.8-9b-distill deleted on perseus (50 GB: HF
+safetensors + BF16/Q8_0/Q4_K_M GGUFs) and Kallista (5.5 GB Q4_K_M). Eval answers kept in /mnt/md0/evals/runs/d38q*.
