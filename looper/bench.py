@@ -24,7 +24,9 @@ RG = {
     "string_manipulation": (dict(min_num_rules=3, max_num_rules=8, min_string_length=5, max_string_length=14), "rules"),
     "family_relationships": (dict(min_family_size=6, max_family_size=10), "family"),
 }
-RG_SEED = {"train": 101, "val": 202, "test": 303}
+# Reasoning Gym seeds item k from seed + k, so nearby seeds overlap (12-02: test 101/202/303 were all inside train):
+# the splits and tasks sit 10M apart.
+RG_SEED = {"train": 10_000_000, "val": 50_000_000, "test": 90_000_000}
 
 
 def _parquet(path):
@@ -84,7 +86,7 @@ def load(source, n=0, levels=(1, 2, 3)):
         split = source.split(":")[1]
         per = n or 1000
         for i, (task, (cfg, _)) in enumerate(RG.items()):
-            for e in rg.create_dataset(task, size=per, seed=RG_SEED[split] + i, **cfg):
+            for e in rg.create_dataset(task, size=per, seed=RG_SEED[split] + 10_000_000 * i // 3, **cfg):
                 items.append({"source": "rg", "task": task, "prompt": e["question"], "answer": str(e["answer"]),
                               "level": _rg_level(task, e["question"])})
         return items
