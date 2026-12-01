@@ -248,6 +248,13 @@ class LoopedQwen35(nn.Module):
             ms.append(x)
         return ms
 
+    def core_with_lora(self, kw, anchor, ckpt=False):
+        """The control without a loop: the core once, with its LoRA at slot (0, 0) (same capacity, depth 1)."""
+        h = anchor
+        for il in range(self.cfg.core_start, self.cfg.core_end):
+            h = self._layer(il, h, kw, pi=0, ri=0, ckpt=ckpt)
+        return h
+
     def coda(self, kw, h, lora=True, ckpt=False):
         """The layers after the core and the final norm: (normed, pre_norm)."""
         for il in range(self.cfg.core_end, len(self.base.model.layers)):
