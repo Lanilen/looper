@@ -1,0 +1,236 @@
+# Looped 9B: the dated record
+
+Everything as it happened, kept whole (this was ~/src/looper/SCOPE.md until 12-01). Current state:
+[RESULTS.md](RESULTS.md); the plan: [PLAN.md](PLAN.md). New entries go at the end.
+
+# Scope (12-01)
+
+Source: blog.tiltastech.com "Looped Qwen3.8-27B" (Nov 27, updates Nov 28/29); repo github.com/jasontitus/loopedqwen (MIT).
+The user 12-01: "Can we bolt it on a thinking 9B instead, and does it fit in 8Gb VRAM once done?"
+
+## What the retrofit is (27B)
+- Frozen Qwen3.8-27B (qwen3_5: 64 layers, GatedDeltaNet x3 + gated attention every 4th, 1 MTP layer).
+- Middle layers 24-39 run T = 1..4 passes a token. Before each pass a zero-init gated "workspace" entry (RMSNorm + SwiGLU,
+  tanh gate); a cross-pass mixer (rank 128) blends pass p with h0, the pre-loop state from layer 23; rank-16 LoRA on core
+  ("routing_and_out") and on coda layers 40-51. 62.85M params, 240 MB BF16. T=1 = the stock model, bit-exact.
+- LoopCD-Hidden (arXiv 2610.02185): before the exit layers, h = rms_match(m_T-1 + w (m_T-1 - m_T-2)), w 0.15 at T=3.
+  No extra FLOPs or cache. Off when thinking is off.
+- MTP head recalibrated (looping moves the final hidden state); 3.57 accepted a step.
+- Training: MLX (Apple, or MLX-CUDA on one H100): Stage 1A 600 + 1B 600 steps (SFT on synthetic latent tasks, coding
+  traces, GSM8K CoT, KL retention against T=1 top-128 at every depth, one-sided </think> stop guard in v3.1), MTP 400
+  steps, cap 7.5 h. Optional Stage 2 RLVR. seq 768-1024. 27B peak training memory 45-75 GB.
+- Claims: thinking tokens -50..-90%, accuracy up at capped budgets (biggest where stock is cut off at 24k). Their
+  low-bit table is Hard-18 = 18 questions: one question = 5.6 points, so its +11 pt deltas are two questions.
+
+## The 9B
+Qwen/Qwen3.5-9B (thinking; the only thinking 9B in the family; Qwen3.8 has no 9B): qwen3_5 like the 27B: 32 layers
+(8 full attention: 3, 7, ..., 31; 24 GatedDeltaNet), d 4096, ffn 12288, 16 q / 4 kv heads of 256, DeltaNet 16 k / 32 v
+heads of 128, vocab 248320, MTP 1 layer (in the HF weights; Unsloth's GGUF drops it). Same arch = the design maps directly:
+core = layers 12-19 (the same 37.5-62.5% band; holds full attention 15 and 19), anchor 11, coda LoRA 20-25.
+The 27B adapter does not transfer; ours must be trained. HF BF16: 18.0 GB (4 shards).
+
+## 8 GB fit (RX 480, UD-Q4_K_XL; measured base: 25.5 tok/s as a sidecar)
+| item | MiB |
+|---|---|
+| layer weights (Q4 UD) | 4338 |
+| output (lm_head) | 796 |
+| token_embd | 546, stays on the host |
+| adapter (~25M params, F16; the RX 480 has no bf16) | ~50-100 |
+| MTP layer (~245M params, Q8_0 / Q4_K) | ~260 / ~140 |
+| KV f16, T=3: 8 + 2x2 looped full-attention slots = 12 x 4 KiB = 48 KiB a token | 16k: 768, 32k: 1536 (q8_0: half) |
+| DeltaNet states, 24 + 2x6 slots x ~2.1 MiB | ~75 |
+| compute buffer (-ub 256..512) | ~400-600 |
+| total, 16k f16 KV | ~6.9 GiB |
+| total, 32k f16 / q8_0 KV | ~7.6 / ~6.9 GiB |
+Fits: 32k with q8_0 KV leaves ~1 GiB; 64k needs q8_0 KV and ~7.7 GiB (tight).
+
+## Speed on the RX 480 (decode is bandwidth bound)
+Base reads ~5.1 GiB a token. T=3 re-reads layers 12-19 (~1.08 GiB) twice: ~7.2 GiB, 1.42x, so ~18 tok/s without MTP.
+A calibrated MTP head should get that back to about base or better. The win has to come from fewer thinking tokens
+(-50% halves an answer's wall time even at 18 tok/s).
+
+## What it takes
+1. Download Qwen/Qwen3.5-9B BF16 (18 GB) to perseus md0 (the user's go).
+2. Baseline: stock 9B on our eval (accuracy, thinking tokens, capped and uncapped).
+3. Trainer: port train_loop.py (MLX) to PyTorch ROCm on an R9700 (pmoe venv /mnt/md0/pmoe/venv); HF transformers'
+   qwen3_5 gives the torch layers; repo's vllm_looped_qwen38/modeling_looped_qwen3_5.py is a torch reference of the loop.
+   Parity check: T=1 equals the stock model. 9B frozen BF16 18 GB + activations (detached stem) fits 32 GB.
+   Estimate: R9700 ~1/5 of an H100's bf16, model 1/3 the 27B: ~8-15 h for Stage 1A+1B+MTP on one R9700.
+4. Engine: a qwen35 loop arch in the fork after inkling2_loop (cache slot -> physical layer, per-pass KV / DeltaNet
+   slots), the gate, mixer, LoRA (merged into the coda weights or kept), LoopCD; GGUF converter for the adapter + MTP.
+5. Measure on the RX 480: VRAM, tok/s, accuracy and thinking tokens against the stock 9B at T=1/2/3.
+
+## Open risk
+- Whether the gain survives at 9B is unproven (the repo lists smaller models as open). The cheapest go/no-go is a
+  short Stage 1A (~200 steps) and a T=1 vs T=3 eval in the torch trainer itself, before any engine work.
+
+## Up to 5 passes with an early exit (the user 12-01: "the idea would be for the 9B at first")
+- Unlike Inkling (trained for exactly 3), we train the 9B's adapter ourselves, so depth 1..5 and the exit are trained in:
+  sample T in {2..5} per step (their trainer samples {2,3,4} with KL retention at every depth), and teach the exit with it
+  (a tiny halting head on the core output, or a step-norm rule ||m_p - m_p-1|| / ||m_p|| calibrated on traces).
+- Skipped passes' cache slots: the 2 attention layers (15, 19) copy the exit pass's K/V; the 6 DeltaNet layers' states
+  have no cheap copy (a state is history): skip the token in those slots' updates, and train with that exit behaviour
+  on so the adapter learns to live with it.
+- Fit at T=5: KV 8 + 4x2 = 16 slots x 4 KiB = 64 KiB a token (16k f16: 1.0 GiB, 32k q8_0: 1.0 GiB), DeltaNet slots 48
+  (~100 MiB): ~7.1 GiB total. Still fits one RX 480.
+- Speed at T=5 without exits: 5.1 + 4 x 1.08 GiB = ~9.4 GiB a token, ~14 tok/s (base 25.5); with exits averaging 3 passes,
+  ~18 before MTP. Training cost grows with the passes (memory and time ~ the sampled depth).
+
+## Base chosen 12-01: empero-ai/Qwen3.8-9B-Distill (the user: "check if we can use the 3.8 9B distillation")
+- Full-parameter SFT of Qwen/Qwen3.5-9B on ~70k Qwen3.8 teacher traces (math/code heavy), Apache-2.0, revision 0934f3d2.
+  Same qwen3_5 arch and tensor set (775 tensors incl. vision; one 17.98 GB safetensors).
+- MTP layer present but UNTRAINED by the distill: its norms hash-identical to Qwen3.5-9B's while the trunk changed
+  (layer 10 norm differs). So its stock MTP drafts for the old trunk; the recipe recalibrates MTP anyway (start from it).
+- Card's scores are thin: MMLU-CoT 0.546 -> 0.751 (base 0.546 is implausibly low: likely cut-off/format failures; strict
+  0.251), gsm8k 0.885 -> 0.870. Card warns of over-long deliberation: more for the loop to cut. Check with our own
+  baseline: distill vs the Qwen3.5-9B UD-Q4_K_XL already on perseus, both at the same quant (we convert the distill).
+- ON PERSEUS 12-01 11:36: /mnt/md0/models/qwen3.8-9b-distill (Windmill 01a22e97-489d; model.safetensors 19,306,305,296 bytes).
+
+## Baseline (started 12-01 ~11:55)
+- GGUFs (p_l9_prep 01a22e9e-0eba): Qwen3.8-9B-Distill BF16 18.4 GB (394 tensors, MTP as blk.32 nextn), Q8_0 9.8 GB,
+  Q4_K_M 5.8 GB (no imatrix), in /mnt/md0/models/qwen3.8-9b-distill. Evals in /mnt/md0/evals (aime_2025, lcb/test6.jsonl).
+- Runner ~/src/looper/eval/evalrun.py; jobs from jobs/mkeval.sh; broker task loop9b (lab-broker cards.yaml).
+- Smoke (01a22e9f-af5b, Qwen3.5-9B UD-Q4, 12k cap): pipeline OK; 55-70 tok/s a stream at -np 8.
+- Full runs (AIME x4 at 32k, LCB v6 175 x1 at 32k, temp 0.6/0.95/20): d38q8 01a22ea5-f049, q35q4 01a22ea5-f1e1,
+  d38q4 01a22ea5-f374.
+
+## Depth beyond 5 (the user 12-01: "if results show improvement along every loop up to 5 and the early exit works
+## well enough, there's no reason not to bump it to 7 or 9")
+- Design for it from the start: max depth is a load-time knob (cache slots allocated for --loop-max), the exit decides
+  per token below it, and the adapter is trained with T sampled over 1..Tmax so one checkpoint covers every depth.
+- Read the shape per depth: accuracy, thinking tokens and the exit histogram at T = 1..Tmax on the same eval. Keep
+  going deeper only while the curve still climbs; the blog's own table is not monotone (4-bit and 1.76-bit at T=4
+  without LoopCD fall below T=2/3), so a plateau or a drop is a real possibility.
+- Costs at T=9 (8 extra passes over layers 12-19): cache 8 + 8x2 = 24 attention slots = 96 KiB a token (16k f16
+  1.5 GiB, 32k q8_0 1.5 GiB) + 72 DeltaNet slots (~150 MiB): ~7.6 GiB at 16k, still one RX 480. A token that uses all 9
+  passes reads ~13.7 GiB (~9.5 tok/s on an RX 480): affordable only if the exit keeps the average near 3.
+- Training: a step at depth T backprops through T-1 passes of the 8 core layers (pass 0 detached); with per-pass
+  checkpointing T=9 at seq 768 should fit one R9700. Sample depths weighted toward small T, so the mean cost stays
+  ~T=4. If Tmax moves later, a short continued run from the 5-pass adapter should do.
+- 12-01 ~12:30 resubmitted one card each (the first grant took the "dual" config; loop9b's dual is now opt-in) with
+  answers in /mnt/md0/evals/runs/LABEL: d38q8 01a22eb9-a30a (resumed 9 AIME answers), q35q4 01a22eb9-a48a,
+  d38q4 01a22eb9-a614. Distill Q8_0 AIME answers run 20-32k tokens (27 tok/s a stream at -np 8): ~7 h a model a card.
+
+## Doomloops (the user 12-01: "a chance this looping will let us catch doomloops and nudge the model out of them")
+- Sensor: per-token pass step norms ||m_p - m_{p-1}|| / exit depths. Expect a loop = a run of tokens settled at the first
+  pass with near-identical trajectories each cycle; may fire before n-gram repeat detectors.
+- Knob: more passes for the next tokens, a larger LoopCD omega, or a perturbed workspace re-entry: change the computation,
+  not just the sampling (controls: temperature bump, repetition penalty).
+- Data: the baselines' cap hits; flag repetition in their tails (evalrun summary), then replay each loop from its start
+  under each nudge with a trained adapter; count escapes and answers still right.
+
+## First smoke on the 0.8B (12-01, ~/src/looper 06befc8, Ti via loop-dev)
+- k_loop08 01a22edc: checks pass on CUDA (fla). 1,500 steps (batch 8 x accum 2, t_max 5, latent tasks 3-10 steps) in
+  19 min, peak 10.3 GiB. Depth curve (300 held-out, ~+-3 pts): stock T1 20.7%; step 1500 T2 48.0, T3 48.0, T4 49.3,
+  T5 47.3; LoopCD no effect. All the gain by T2, flat after.
+- Control k_loop08c 01a22eea (the same LoRA, no loop, depth 1) and the by-length eval k_loop08e 01a22ef8 (3-10 in range,
+  11-16 beyond) queued. The user: "every chance this overtrains, but as an early smoke test this is all very useful".
+- RESULT 12-01: control k_loop08c (no loop, same LoRA): 47.3% exact, CE 0.728 vs the loop's T2-T5 47.3-49.3%, CE
+  0.709-0.716. By length (k_loop08e 01a22f05, 180 items a bucket, ~+-3.5 pts), loop T2..T5 vs control T1L:
+  3-5 61.7-64.4 vs 60.6; 6-8 45.6-48.3 vs 45.6; 9-10 33.9-35.6 vs 35.0; 11-13 34.4-37.8 vs 34.4; 14-16 26.7-30.6 vs 28.9.
+  The loop adapter's own T1L matches its T2-T5 too. So on the 0.8B with direct-answer latent tasks, depth adds nothing
+  beyond fine-tuning, in range or beyond it. Not a verdict on the recipe: their gains were thinking-mode traces on a
+  27B (fewer thinking tokens); the 9B on perseus with self-distilled thinking traces is the real test.
+
+## Cumulative nudging (the user 12-01: "what happens if the transitions ... keep getting nudged by omega or a variable factor")
+- = over-relaxation / momentum of the pass iteration: each pass starts from m_p + w_p (m_p - m_{p-1}) instead of m_p
+  (LoopCD = the same once, at the exit). Helps when passes creep monotonically toward the settled state (fewer passes
+  to settle: pairs with the exit); hurts when they overshoot or oscillate (compounds over 5-9 passes). The reference's
+  vLLM code carries an off-by-default "Riccati damper" capping step growth: the authors worried about divergence.
+- Two tests: (1) inference only, a fixed w at every transition (rms-matched) on an adapter trained without it: a quick
+  look, OOD for later passes; (2) TRAINED: a learned per-pass momentum gate on (m_{p-1} - m_{p-2}), zero init = today's
+  model, so training sets the per-pass factor. New information for the adapter (it now sees only m_prev and the
+  anchor); costs one hidden vector a token a pass.
+- With momentum the exit must read the un-nudged step norm; a larger w is also a doomloop "push harder" knob.
+- Plan: (1) on the 0.8B thinking adapter after k_loop08t, (2) as a looper trainer option against the no-loop control.
+- The user: "So every loop is a potential end and gets nudged, basically." Two levels: (a) NUDGE THE READOUT: at each
+  pass the exit candidate is m_p + w (m_p - m_{p-1}); an exiting token gives that to the coda, a continuing one goes on
+  from the un-nudged m_p = LoopCD at a variable exit (safe, the default for the exit design; the exit rule can judge the
+  nudged candidate). (b) NUDGE THE TRAJECTORY: the nudged state also starts the next pass = cumulative momentum (trained).
+- 12-01 the user: "let's test both the 'potential exit' scenarios, and the over-relaxation/momentum". looper 1a28255:
+  passes() takes fixed momentum (inference, rms-matched) and cfg.momentum (learned per-pass gate, zero init = stock,
+  checked); generate() simulates a per-token exit (every pass runs, the readout is the first pass under tau, nudged or
+  not); the "remaining passes" slot index assumes t_max under an exit (an exit-trained model must drop it or fix it).
+  Job k_loop08n (queued after k_loop08t): evalnudge on the thinking loop adapter + a learned-momentum adapter + its table.
+- 12-01 k_loop08t (01a22f33-9082) FAILED usefully: stock 0.8B with thinking at 3-10 steps and a 3,072 cap = 13% right,
+  median thinking = the cap (it overthinks); 232 traces kept (210 trace, 22 machine, 0 path), their thinking median
+  650; training OOM in the teacher's full-vocab softmax (fixed: chunked losses, looper 3rd commit after 1a28255).
+  k_loop08n failed with it (no adapter). Redone as one chain k_loop08t2: tasks 3-7 steps, cap 4,096, 600 a kind.
+
+### 12-01 evening: k_loop08t2 -> k_loop08t3
+k_loop08t2 (01a22f83-e5e1): traces done (3-7 steps, 4,096 cap): stock 0.8B 18% right (639/3600 samples), thinking
+mean 3,334 / median 4,096 (the cap); 461 prompts of 1,800 kept, kept traces thinking mean 811 / median 598, lengths
+p50 709 / p90 1,687 / max 4,139 tokens. Loop training OOM at step 3 (peak 6.9 GiB at T=2, 8.9 at T=5; a batch of 4 long
+traces). Fix: looper 1f83576 --max-tokens (micro-batches by padded size, 4,096). k_loop08t3 (01a2302d-cf01) reuses
+those traces, 400 steps (~14 epochs on 461 traces), then the same chain (control, table, nudge, momentum, table-mom).
+
+## Prior art read 12-01: Vnswz/Qwen3.8-9B-Loop6-Adapter (HF, 2026-11-20; engine CympUser/llama.cpp-qwen-loop)
+- Base: the "uncensored-heretic" (abliterated) Qwen3.8 distill, Q4_K_S. Trained QLoRA-style: frozen weights repacked
+  from the GGUF to group-int4 on the GPU (3070 Ti 8 GB, peak 6.3 GB).
+- Split 4 / 24 / 4: the core is blocks 4..27 (75% of the model), K=1..6. Bridge per loop k: core_in = anchor +
+  RMSNorm(h)*s_k + e_k; h_k = h + tanh(g_k)(Core(core_in) - core_in). Per-loop LoRA rank 8 on attn_output / ssm_out /
+  ffn_down only, k=1..5; pass 0 frozen, so K=1 = the base. 23.6M params, 45 MB GGUF. KV per loop (last_loop shared
+  slots broke long context: needle 10 -> 0).
+- Loss: CE at EVERY depth ("anytime"), a monotone margin (loss_k must beat loss_{k-1} by 0.025, weight 0.8), top-64 KL
+  to K=1 only on tokens the base already gets right (ce < 0.35). 200 train / 51 eval self-distilled samples in 5
+  categories, 50 + 20 steps.
+- Results: own probes only. Quality 70/70/70/90 at K=1/2/4/6; the whole K=6 gain is B2, a prompt-injection probe (0 ->
+  20) that training category A taught directly (policy distilled out of the prompt); B7 falls 10 -> 5 with K. No
+  no-loop control, no AIME/LCB, no thinking length, no exit. Speed 56.6 -> 19.1 tok/s at K=6 (a 24-layer core).
+- For us: no evidence the loop (rather than the fine-tune) helps; our 0.8B smoke found exactly that confound.
+  Worth borrowing: the anytime + monotone loss (every depth a valid readout: what an early exit needs) and the
+  selective KL anchor; their llama.cpp fork as a reference for per-loop LoRA + per-loop KV in our qwen35loop arch.
+- 12-01: the user "might be worth it": anytime arm added (looper 848e4b4 --anytime: CE + KL at every depth 2..T, depth
+  T still sampled, so early depths are read with passes still to come = the exit's view; monotone hinge on CE with a
+  relative margin 2% (their absolute 0.025 is too big for our trace CE ~0.08), lam_mono 0.8). Job k_loop08a
+  (01a2309a-ba53) queued behind k_loop08t3: same traces, 400 steps, then the table and nudge/exit tests.
+- 12-01: k_loop08a resubmitted as 01a230a4-2f52-00d2-5c8e-68bf326f85dd with the past-5 tests: the t_max-5 anytime adapter's table at T1..T7 (6, 7 extrapolated), a t_max-7 anytime adapter (table T1..T7, exit tests up to 7 passes; looper c5063e5). The first submission 01a2309a was cancelled before it started.
+
+## Baselines 12-01 (one R9700 each, temp 0.6, 32k cap; AIME 2025 x4 samples, LCB v6 175 x1)
+| run | AIME | AIME tokens median / cap hits | LCB | LCB easy/med/hard | LCB tokens median / cap hits |
+|---|---|---|---|---|---|
+| distill Q8_0 (d38q8) | 72/120 = 60.0% | 28,568 / 49 | 76/175 = 43.4% | 37/43, 27/52, 12/80 | 11,800 / 53 |
+| stock 3.5 UD-Q4_K_XL (q35q4) | 73/120 = 60.8% | 28,080 / 46 | 92/175 = 52.6% | 40/43, 36/52, 16/80 | 30,195 / 82 |
+| distill Q4_K_M (d38q4) | running (AIME 59/120 answered) | | | | |
+Doomloops (the last quarter of the thinking >50% 64-char chunks seen before): distill Q8 AIME 2 (of 49 cap hits),
+LCB 22 (of 53 cap hits, none right); stock 3.5 AIME 0, LCB 11 (10 at the cap, 4 still right). Most cap hits are long
+thinking, not loops. The distill's "scores better" does not hold here: equal on AIME, 9 points worse on LCB (but its
+code answers are far shorter: solved ones 4.3k tokens mean vs 17.2k).
+- 12-01, the user: "Might be able to determine it from curves". Vnswz's own held-out NLL: gains per pass 0.127, 0.0675,
+  0.0309, 0.0152, 0.0073 (ratio ~0.49 every pass); a fit on passes 2-5 predicts the 6th exactly (0.0073). K=4 reaches
+  88% of the whole K->inf gain, K=5 94%, K=6 97%; everything past 6 is worth 0.007 NLL, and token accuracy moves
+  +0.02 pt from 5 to 6. So their K=6 probe jump (B2) is not depth showing on the average. The average can hide hard
+  tokens: the decay ratio per task length (bucket) is the test (a ratio near 1 on long tasks = depth still pays there).
+  k_loop08a resubmitted as 01a230a5-af53 without the 7-pass exit test; its T6/T7 rows check the fit from T1..T5.
+- 12-01 the user: "If the final quant test confirms, guess we stick to qwen 3.5. we'll need the original 16, and you
+  can delete the 3.8 distill. Looks like they over promised and under delivered". Plan when d38q4 (01a22eb9-a614)
+  finishes: if the distill Q4 is not better than stock 3.5 UD-Q4_K_XL (LCB 52.6%, AIME 60.8%): submit
+  jobs/p_dl_q35.sh (Qwen/Qwen3.5-9B BF16 c2022362, 19.3 GB -> perseus /mnt/md0/models/qwen3.5-9b), then delete
+  /mnt/md0/models/qwen3.8-9b-distill on perseus (50 GB: safetensors + BF16/Q8/Q4 GGUFs) and Kallista (5.5 GB Q4).
+  The eval answers in /mnt/md0/evals/runs/d38* stay.
+- 12-01 the user: "15 = 1 + 2 + 4 + 8 ... a clean nudge spread over first loop + 4 extra loops. Or a learned or
+  adjusted curve nudge instead of a fixed one?" Added to evalnudge (looper above, picked up by k_loop08t3's and
+  k_loop08a's nudge stages): T5+dbl0.15 (momentum 0.01/0.02/0.04/0.08 at transitions 1-4), T5+aitken0.3/1.0 (readout
+  omega per token = r/(1-r), r = this step / the step before, clamped), exit+aitken0.3. Reading: LoopCD's omega
+  multiplies the last step, so omegas don't add up across transitions; with steps halving, doubling weights give an
+  equal absolute push per transition; and for a geometric tail the right readout omega is r/(1-r) (r 0.5 -> 1.0,
+  omega 0.15 <-> r 0.13), so it can be measured per token instead of fixed. Learned: k_loop08t3's momentum arm learns
+  the per-pass trajectory curve (mom_base + mom_pass), report its values; a learned readout omega per depth is the
+  remaining option (needs training).
+- k_loop08t3 table (12-01 21:13; 150 test tasks 3-8 steps, 4,096 cap): stock T1 30.7% (thinking median 4,096, cut
+  114); loop T2 40.0 / T3 42.7 / T4 46.0 / T5 45.3% (medians 2,329 / 1,228 / 1,847 / 1,567; cut 72/68/70/65); no-loop
+  control T1L 47.3% (median 1,215, cut 61). Thinking is shortened and accuracy up, but by the fine-tune on short
+  traces: the control matches or beats every depth (+-4 pt noise at n=150). Same finding as the direct-answer smoke.
+  Its nudge stage started 21:13, before the new nudge variants (d2f6395): those run in k_loop08a only.
+- 12-01 the user asked how accuracy is measured: the old evalgen score counted a cut answer's last integer (luck on small answer spaces). Strict scoring looper 64e121c (k_loop08a uses it); k_loop08t3's table rescored in k_loop08t3s (01a230ba-1538-786f-e040-6151417ece0e).
+- 12-01 the user: accuracy on the answers no run cut at the cap. 9B baselines (d38q8 vs q35q4):
+  AIME: 60 of 120 answers uncapped in both (19 problems): distill 60/60 = 100%, stock 59/60; each on its own uncapped
+  71/71 and 73/74. On AIME practically every finished answer is right: the score = the share that finishes inside 32k,
+  so shorter thinking IS accuracy at a fixed cap.
+  LCB: 83 of 175 uncapped in both: distill 61/83 = 73.5% (median 1,291 tokens on the subset), stock 75/83 = 90.4%
+  (median 11,463): the distill under-thinks code (short and wrong); own uncapped 62.3% vs 88.2%.
+  0.8B: looper c73a4df (looper.uncapped) runs on k_loop08t3s's and k_loop08a's per-item rows when they finish.
+
+## 12-01: notes moved into the looper repo
+The user: "consolidate into one location and split results". docs/ (RESULTS, PLAN, LOG, PORT), eval/ (the AIME/LCB
+harness), jobs/ (every job script, sub.sh, wait.sh). ~/ClaudeCode/looped-9b is a link here.

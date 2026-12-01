@@ -1,0 +1,74 @@
+# Looped Qwen3.5: results so far
+
+Current conclusions first; the tables below them; the full dated record in [LOG.md](LOG.md), the design in
+[PLAN.md](PLAN.md) and [PORT.md](PORT.md). Updated 2026-12-01.
+
+## Where it stands
+- **No evidence yet that the loop itself helps.** On the 0.8B, both with direct answers and with thinking, a no-loop
+  control fine-tuned on the same data matches the looped adapter at every depth (2 to 5 passes). The gains over stock
+  come from the fine-tune. The 9B, trained on self-distilled thinking traces, is the real test (not started).
+- **Thinking gets shorter, accuracy goes up on the 0.8B, but the control does it too** (stock median thinking 4,096 =
+  the cap, ~1.2-2.3k after training on the shortest correct traces).
+- **Base for the 9B: stock Qwen3.5-9B, pending one check.** The Qwen3.8 distill ties it on AIME and is 9 points worse
+  on LiveCodeBench; if the distill Q4 baseline confirms, download Qwen/Qwen3.5-9B BF16 and delete the distill.
+- **On AIME the cap decides the score:** nearly every answer that finishes inside 32k tokens is right. So shorter
+  thinking would be accuracy directly, if the loop can shorten it.
+- **Past 5 passes looks worthless on the only curve we have** (Vnswz's adapter): each pass gains half the previous one;
+  checking on ours (the 6 and 7 rows of k_loop08a).
+- **Scoring was fixed 12-01:** the 0.8B tables before looper 64e121c counted a cut-off answer's last number (luck on
+  small answer spaces). Tables from that commit on are strict, with the old score kept as `acc_loose`.
+
+## 9B baselines (no loop)
+One R9700 each, llama-server -np 8, temp 0.6 / top-p 0.95 / top-k 20, 32k-token cap. AIME 2025: 30 problems x 4
+samples. LiveCodeBench v6: 175 problems x 1. Answers with full thinking: perseus `/mnt/md0/evals/runs/<run>/`.
+
+| run | AIME | median tokens / cut at cap | LCB | LCB easy / medium / hard | median tokens / cut at cap |
+|---|---|---|---|---|---|
+| Qwen3.8 distill Q8_0 (d38q8) | 72/120 = 60.0% | 28,568 / 49 | 76/175 = 43.4% | 37/43, 27/52, 12/80 | 11,800 / 53 |
+| stock Qwen3.5 UD-Q4_K_XL (q35q4) | 73/120 = 60.8% | 28,080 / 46 | 92/175 = 52.6% | 40/43, 36/52, 16/80 | 30,195 / 82 |
+| Qwen3.8 distill Q4_K_M (d38q4) | running | | | | |
+
+On the answers that finished in both runs:
+
+| | AIME (60 answers, 19 problems) | LCB (83 problems) |
+|---|---|---|
+| distill Q8_0 | 60/60 = 100% | 61/83 = 73.5% (median 1,291 tokens) |
+| stock 3.5 Q4 | 59/60 = 98.3% | 75/83 = 90.4% (median 11,463 tokens) |
+
+The distill under-thinks code: short and wrong more often. Doomloops (the last quarter of the thinking mostly
+repeating earlier text): distill AIME 2, LCB 22 (none right); stock AIME 0, LCB 11 (4 still right). Most cap hits are
+long thinking, not loops.
+
+## 0.8B (Qwen3.5-0.8B, core layers 8-15, on the 4070 Ti)
+
+### Direct answers, no thinking (k_loop08 / 08c / 08e)
+Synthetic tasks (trace a program, shortest path, a mod-7 register machine), teacher-forced exact match, ~+-3 points.
+
+| | T1 stock | T2 | T3 | T4 | T5 | no-loop control |
+|---|---|---|---|---|---|---|
+| exact match | 20.7% | 48.0 | 48.0 | 49.3 | 47.3 | 47.3 |
+
+By task length (3-5 up to 14-16 steps, beyond the training range), loop and control stay within noise of each other.
+
+### Thinking on (k_loop08t3)
+Trained on 461 self-distilled shortest-correct traces (3-7 steps), 400 steps. Generated on 150 test tasks (3-8 steps),
+4,096-token cap. **Loose scoring** (a strict re-score, k_loop08t3s, is queued).
+
+| | accuracy | median thinking | cut at cap |
+|---|---|---|---|
+| stock T1 | 30.7% | 4,096 | 114 |
+| loop T2 | 40.0% | 2,329 | 72 |
+| loop T3 | 42.7% | 1,228 | 68 |
+| loop T4 | 46.0% | 1,847 | 70 |
+| loop T5 | 45.3% | 1,567 | 65 |
+| no-loop control | 47.3% | 1,215 | 61 |
+
+Pending on the same traces: the nudge/exit tests (LoopCD readout, simulated exit, fixed and learned momentum), and
+k_loop08a: the every-depth ("anytime") loss, depths 6-7, the doubling momentum schedule and the per-token adjusted
+(Aitken) nudge.
+
+## Prior art: Vnswz/Qwen3.8-9B-Loop6-Adapter (read 12-01)
+QLoRA-style (frozen Q4_K_S weights repacked to int4), a 24-of-32-layer core, 1-6 passes, per-pass rank-8 LoRA, 200
+training samples, judged only on its own probes, no no-loop control. Its own held-out loss gains per pass: 0.127,
+0.068, 0.031, 0.015, 0.007, halving each pass (a fit on passes 2-5 predicts the 6th exactly); 4 passes reach 88% of
+the gain, 6 reach 97%. Borrowed: the every-depth loss with a monotone margin (looper `--anytime`).
