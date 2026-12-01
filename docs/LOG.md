@@ -270,3 +270,22 @@ T5+mom0.15 45.6 | T5+mom0.3 45.6. n=90: one standard error ~5 pts, so all of it 
 41.1, is 1.5 SE). The exit keeps T5's accuracy at ~3 passes a token. Step norms (median) by pass: 2: 0.163, 3: 0.039,
 4: 0.110, 5: 0.104: the trajectory does not converge; pass 3 nearly stops and 4-5 move again (deep passes
 sampled least in training). Next: momentum adapter (training from 23:12), its table, then k_loop08t3s on the Ti.
+
+## 12-02: why did loop AND control jump? (the user: "I don't trust that result yet ... if both paths had shown little to
+## no gains I'd believe it more")
+Checks on CPU, no GPU:
+- Format is not it: stock writes a bare number and <|im_end|> on every direct item (teacher-forced 17/60 right, number
+  and end alike; greedy answers like '1<|im_end|>'). Stock simply guesses: its 20.7% matches always answering the
+  commonest train answer (19.3% over the three tasks; per task trace '0' 19%, path '-1' 27%, machine '0' 12%).
+- The jump is mostly ONE task, and it has shortcuts. Direct smoke at step 1500 (loop T2 / control T1L): path 20 -> 69 /
+  68%, trace 22 -> 41 / 39%, machine 20 -> 34 / 35%. Path heuristics with no search, on 400 test items: "no way in or
+  out -> -1, else 1" 41.0%; + "direct edge -> 1" 63.8%; + 2 hops 74.5%. So the fine-tune mostly learned to glance at
+  the edge list, which needs no depth: loop and control both learn it, and it says nothing about depth either way.
+  Trace "untouched variable = its start value, else 0": 24%.
+- So the 0.8B is not a bad model fixed by a little training: these synthetic puzzles are narrow and shortcut-able,
+  stock never saw them and guesses, and the gain is the shortcuts. The loop-vs-control comparison was dominated by
+  items no depth can help or hurt. Thinking table: the jump is mostly stock running out of budget (114 of 150 cut at
+  4,096); the finished-only subset (k_loop08t3s) separates that.
+- Fix (proposed): v2 tasks without shortcuts (path: the target reachable, no direct edge, length >= 3, answers
+  balanced; trace: the printed variable always changed; per-task chance and the heuristic ceilings reported beside
+  every table), then the loop-vs-control direct smoke again on them.

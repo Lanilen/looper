@@ -4,6 +4,10 @@ Current conclusions first; the tables below them; the full dated record in [LOG.
 [PLAN.md](PLAN.md) and [PORT.md](PORT.md). Updated 2026-12-01.
 
 ## Where it stands
+- **The 0.8B comparisons so far can't tell (12-02).** Both arms' big jump over stock is mostly shortcuts: on the
+  path task a glance at the edge list (no way in/out = -1, a direct edge = 1) scores 64% with no search, and trained
+  models score ~69%; stock just guesses (its 20.7% = always answering the commonest answer). Items that need depth are
+  a minority, so loop = control says little either way. v2 tasks without shortcuts are proposed (LOG.md 12-02).
 - **No evidence yet that the loop itself helps.** On the 0.8B, both with direct answers and with thinking, a no-loop
   control fine-tuned on the same data matches the looped adapter at every depth (2 to 5 passes). The gains over stock
   come from the fine-tune. The 9B, trained on self-distilled thinking traces, is the real test (not started).
