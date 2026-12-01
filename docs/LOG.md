@@ -262,3 +262,11 @@ Full check rerun (01a230e6-181b) passes: tests, 30 training steps plain and --an
 Speed: ~8 s a step on the R9700 vs ~5.7 on the 4070 Ti (same settings; the Ti is faster for the 0.8B).
 Moved: k_loop08a (cancelled on Kallista) -> p_loop08a 01a230f2-6164 on perseus (loop9b, card r9700). k_loop08t3s
 stays on the Ti (short; runs right after k_loop08t3), so the two run in parallel.
+
+## 12-01 23:12: k_loop08t3 nudge stage (loop adapter, 90 test tasks 3-8 steps, 4,096 cap, LOOSE scoring)
+T5 41.1% | T2 37.8 | T3+cd0.15 46.7 | T3+cd0.3 45.6 | T5+cd0.15 41.1 | T5+cd0.3 44.4 | exit tau 0.0455 45.6 (3.19
+passes a token) | +cd0.15 52.2 (3.21) | exit tau 0.1201 48.9 (2.89; thinking median 1,040) | +cd0.15 47.8 (2.92) |
+T5+mom0.15 45.6 | T5+mom0.3 45.6. n=90: one standard error ~5 pts, so all of it is within noise (the best, 52.2 vs
+41.1, is 1.5 SE). The exit keeps T5's accuracy at ~3 passes a token. Step norms (median) by pass: 2: 0.163, 3: 0.039,
+4: 0.110, 5: (see nudge.json): the trajectory does not converge; pass 3 nearly stops and 4-5 move again (deep passes
+sampled least in training). Next: momentum adapter (training from 23:12), its table, then k_loop08t3s on the Ti.
