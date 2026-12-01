@@ -70,10 +70,12 @@ def sample_depth(rng, t_max, weights):
 
 
 def _score(rows, lm, normed, tgt, chunk, T, om):
-    logits = lm.base.lm_head(normed).float()
     mask = tgt != -100
-    ce = F.cross_entropy(logits[mask], tgt[mask], reduction="none")
-    exact = ((logits.argmax(-1) == tgt) | ~mask).all(-1)
+    logits = lm.base.lm_head(normed[mask]).float()        # the answer positions only (the vocabulary is 248k)
+    ce = F.cross_entropy(logits, tgt[mask], reduction="none")
+    right = torch.ones_like(mask)
+    right[mask] = logits.argmax(-1) == tgt[mask]
+    exact = right.all(-1)
     for b, it in enumerate(chunk):
         r = rows.setdefault((T, om, it["task"]), [0, 0, 0.0, 0])
         r[0] += int(exact[b]); r[1] += 1
