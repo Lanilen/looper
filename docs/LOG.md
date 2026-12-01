@@ -305,3 +305,9 @@ Checks on CPU, no GPU:
   GSM8K + 1,500 MATH train problems, loop + control 400 steps, generated table on 300 GSM8K test + 238 MATH-500 at T1,
   T2, T3, T5, T1L, then the finished-in-every-run subset. p_loop08a (anytime on the old puzzles) cancelled after its
   training (in its table stage) to free the card: rerun the anytime arm on the new data later.
+
+## 12-02 00:53: k_loop08t3 done: learned momentum (old puzzles, thinking; strict scoring from here)
+Momentum adapter's table (150 tasks, strict / loose): stock T1 14.0 / 27.3% (half of stock's old "right" answers were a
+cut-off answer's lucky last number), T2 35.3 / 42.7, T3 38.7 / 47.3, T4 36.0 / 47.3, T5 36.0 / 43.3; path 0% strict
+at every depth. Learned weights stay near zero: per transition mean w 0.008 / 0.007 / 0.008 / 0.006 (|w| <= 0.063):
+training did not want momentum. The plain loop and control get strict numbers from k_loop08t3s.
