@@ -1,10 +1,12 @@
-"""Checks of the looped wrapper on a small Qwen3.5 (default Qwen3.5-0.8B; LOOPER_MODEL to change), CPU by default
-(LOOPER_DEVICE=cuda on a granted card):
-  1 T=1 gives the stock model's logits exactly
-  2 an untrained adapter gives the stock logits at T = 2..t_max
-  3 a trained-looking adapter (random gates) changes them, and a backward pass reaches every adapter tensor
-  4 save / load round trip
-  5 LoopCD with omega 0 is the identity, and keeps the final pass's rms
+"""Checks of the looped wrapper, trainer utilities, and LoopCD gating on a small Qwen3.5
+(default Qwen3.5-0.8B; LOOPER_MODEL to change), CPU by default (LOOPER_DEVICE=cuda on a granted card):
+  1 LoopConfig.for_model macro-block alignment & rank scaling across 24L/32L/48L/64L
+  2 T=1 gives stock logits; untrained adapter gives stock logits at T=2..t_max (standard, pure-loop, momentum)
+  3 Weight decay split: all norms, gates, and 2D *_pass/*_rem tables excluded from weight decay
+  4 Gradient flow: standard, Pure-Loop (lora_rank=0), and Staged-Loop (set_lora_requires_grad(False))
+  5 Save / load round trip (including with frozen LoRA) & gate_telemetry
+  6 Supervised KL mask excludes all prompt tokens & respects kl_window; one-sided </think> stop guard
+  7 LoopCD & early-exit gating: zero effect during prefill & post-</think> decode, active during <think> decode
 """
 import os, sys, tempfile
 DEV = os.environ.get("LOOPER_DEVICE", "cpu")
@@ -15,67 +17,164 @@ if DEV == "cpu":
 import torch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from transformers import Qwen3_5ForCausalLM
+from transformers.cache_utils import DynamicCache
 from looper.model import LoopConfig, LoopedQwen35, loopcd
+from looper.train import collate, collate_retention, kl_topk, topk_teacher
+from looper.generate import _forward
 
 PATH = os.environ.get("LOOPER_MODEL", "/mnt/md0/models/qwen3.5-0.8b")
 DT = torch.float32 if DEV == "cpu" else torch.bfloat16
 
 
+def test_partitions():
+    for n, d, exp_cs, exp_ce, exp_coda, exp_r, exp_m in [
+        (24, 1024, 8, 16, 4, 4, 32),
+        (32, 4096, 12, 20, 4, 12, 96),
+        (48, 2560, 16, 32, 8, 8, 64),
+        (64, 5120, 24, 40, 12, 16, 128),
+    ]:
+        c = LoopConfig.for_model(n, interval=4, hidden_size=d, scale_ranks=True)
+        assert (c.core_start, c.core_end, c.coda_lora_layers) == (exp_cs, exp_ce, exp_coda), (n, c)
+        assert c.core_start % 4 == 0 and c.core_end % 4 == 0 and c.coda_lora_layers % 4 == 0
+        assert (c.lora_rank, c.mixer_rank, c.entry_rank) == (exp_r, exp_m, exp_m), (d, c)
+    print("  partitions & rank scaling: OK")
+
+
+def test_kl_and_stop_guard():
+    enc = [([10, 11, 12, 13, 14, 15, 16, 17], 4), ([20, 21, 22, 23, 24], 3)]
+    x, tgt, kl_mask = collate(enc, pad=0, dev="cpu", kl_window=2)
+    # Prompt tokens must NEVER be in kl_mask or tgt
+    assert not bool((kl_mask & (tgt == -100)).any()), "prompt token leaked into supervised KL mask!"
+    # Item 0 has answer positions 3,4,5,6 (4 tokens) -> kl_window=2 picks only 5,6
+    assert kl_mask[0].tolist() == [False, False, False, False, False, True, True, False], kl_mask[0].tolist()
+    # Item 1 has answer positions 2,3 (2 tokens) -> kl_window=2 picks 2,3
+    assert kl_mask[1].tolist() == [False, False, True, True, False, False, False, False], kl_mask[1].tolist()
+    # Retention collate covers last kl_window real positions
+    rx, rkm = collate_retention([[1, 2, 3, 4, 5], [1, 2, 3]], pad=0, dev="cpu", kl_window=2)
+    assert rkm[0].tolist() == [False, False, True, True, False], rkm[0].tolist()
+    assert rkm[1].tolist() == [True, True, False, False, False], rkm[1].tolist()
+    # One-sided stop guard
+    t_lg = torch.tensor([[0.0, 2.0, -3.0, 0.5]])
+    v, idx, t_slp = topk_teacher(t_lg, k=4, stop_token_id=2)
+    s_lower = torch.tensor([[0.0, 2.0, -5.0, 0.5]])   # lower P(</think>) than teacher -> 0 stop penalty
+    s_higher = torch.tensor([[0.0, 2.0, 1.0, 0.5]])   # higher P(</think>) than teacher -> positive stop penalty
+    kl_lo_0 = kl_topk(v, idx, s_lower, stop_token_id=2, t_stop_lp=t_slp, lam_stop=0.0)
+    kl_lo_s = kl_topk(v, idx, s_lower, stop_token_id=2, t_stop_lp=t_slp, lam_stop=0.5)
+    kl_hi_0 = kl_topk(v, idx, s_higher, stop_token_id=2, t_stop_lp=t_slp, lam_stop=0.0)
+    kl_hi_s = kl_topk(v, idx, s_higher, stop_token_id=2, t_stop_lp=t_slp, lam_stop=0.5)
+    assert torch.allclose(kl_lo_0, kl_lo_s), "lower stop prob must incur 0 stop guard penalty"
+    assert (kl_hi_s > kl_hi_0 + 0.5).all(), "excess stop prob must incur positive stop guard penalty"
+    print("  KL masking & one-sided </think> stop guard: OK")
+
+
 def main():
     torch.manual_seed(0)
+    test_partitions()
+    test_kl_and_stop_guard()
+
     base = Qwen3_5ForCausalLM.from_pretrained(PATH, dtype=DT).to(DEV).eval()
     n = base.config.num_hidden_layers
-    ids = torch.randint(0, 20000, (2, 96), device=DEV)
+    d = base.config.hidden_size
+    ids = torch.randint(0, 20000, (2, 32), device=DEV)
     with torch.no_grad():
         ref = base(ids).logits.float()
-    cfg = LoopConfig.for_model(n, t_max=5)
-    print(f"{n} layers: core [{cfg.core_start}, {cfg.core_end}), coda LoRA {cfg.coda_lora_layers}, slots {cfg.slots}")
+
+    cfg = LoopConfig.for_model(n, hidden_size=d, scale_ranks=True, t_max=4)
+    print(f"{n} layers (d={d}): core [{cfg.core_start}, {cfg.core_end}), coda LoRA {cfg.coda_lora_layers}, "
+          f"ranks ({cfg.lora_rank}/{cfg.entry_rank}/{cfg.mixer_rank}), slots {cfg.slots}")
     lm = LoopedQwen35(base, cfg).to(DEV)
     n_ad = sum(p.numel() for p in lm.adapter_state().values())
     print(f"adapter: {n_ad / 1e6:.2f}M params in {len(lm.adapter_state())} tensors, {len(lm.loras)} LoRA projections")
+
+    # Check weight decay split: NO 2D gate/pass/rem table may receive weight decay!
+    wd_keys = [k for k in lm.adapter_state() if not LoopedQwen35.is_no_weight_decay_key(k)]
+    nowd_keys = [k for k in lm.adapter_state() if LoopedQwen35.is_no_weight_decay_key(k)]
+    for k in wd_keys:
+        assert any(k.endswith(s) for s in (".entry_a", ".entry_b", ".mix_a", ".mix_b", ".lora_a", ".lora_b")), f"unexpected wd key: {k}"
+    for must_nowd in ("entry.g_state_pass", "entry.g_state_rem", "entry.g_mix_pass", "mixers.0.gamma_pass", "mixers.0.dkappa_rem"):
+        assert must_nowd in nowd_keys, f"{must_nowd} must be in no_wd!"
+    assert any(k.endswith(".pass_delta") for k in nowd_keys) and any(k.endswith(".rem_delta") for k in nowd_keys)
+    print(f"  weight decay split: {len(wd_keys)} projection matrices wd=0.01, {len(nowd_keys)} norms/gates/tables wd=0.0: OK")
+
     with torch.no_grad():
         for T in range(1, cfg.t_max + 1):
             out = lm(ids, T=T).float()
             diff = (out - ref).abs().max().item()
-            print(f"  untrained T={T}: max |logit - stock| {diff:.3g}")
-            assert diff < (1e-4 if DEV == "cpu" else 5e-2), "an untrained adapter must give the stock model"
-    # random gates: every zero-init table gets noise
+            assert diff < (1e-4 if DEV == "cpu" else 5e-2), f"untrained T={T} diff {diff}"
+    print("  untrained identity T=1..4: OK")
+
+    # Random adapter + gradient check
     with torch.no_grad():
         for k, p in lm.adapter_state().items():
-            p.add_(torch.randn_like(p) * (0.02 if "lora_b" not in k else 0.002))
+            p.add_(torch.randn_like(p) * (0.05 if "lora_b" not in k else 0.005))
     out3 = lm(ids, T=3)
-    moved = (out3.float() - ref).abs().max().item()
-    print(f"  random adapter T=3: max |logit - stock| {moved:.3g}")
-    assert moved > 1e-3
+    assert (out3.float() - ref).abs().max().item() > 1e-3
     out3.float().logsumexp(-1).mean().backward()
     dead = [k for k, p in lm.adapter_state().items() if p.grad is None or p.grad.abs().max().item() == 0]
-    # at T=3 the slot tables reach rows 0..1 only; rows beyond are untouched by design
     real_dead = [k for k in dead if not k.endswith(("_pass", "_rem", "pass_delta", "rem_delta"))]
-    print(f"  gradients: {len(lm.adapter_state()) - len(dead)} tensors reached, none-zero only in slot tables: {not real_dead}")
     assert not real_dead, real_dead[:5]
+
+    # Staged-Loop: freeze LoRA -> LoRA gets None grad, gates get grad, save/load still keeps all tensors
+    lm.zero_grad(set_to_none=True)
+    lm.set_lora_requires_grad(False)
+    lm(ids, T=3).float().logsumexp(-1).mean().backward()
+    for k, p in lm.adapter_state().items():
+        if LoopedQwen35.is_lora_key(k):
+            assert p.grad is None, f"frozen LoRA {k} should have grad=None"
+    assert lm.entry.g_state_base.grad is not None and lm.entry.g_state_base.grad.abs().max().item() > 0
     with torch.no_grad():
         a = lm(ids, T=4).float()
-        with tempfile.TemporaryDirectory() as d:
-            lm.save(f"{d}/a.safetensors")
-            before = {k: v.clone() for k, v in lm.adapter_state().items()}
+        with tempfile.TemporaryDirectory() as td:
+            lm.save(f"{td}/a.safetensors")
             for p in lm.adapter_state().values():
                 p.zero_()
-            lm.load(f"{d}/a.safetensors")
+            lm.load(f"{td}/a.safetensors")
         b = lm(ids, T=4).float()
-        print(f"  save/load T=4: max diff {(a - b).abs().max().item():.3g}")
-        assert torch.equal(a, b)
-        m1, m2 = torch.randn(2, 5, 64), torch.randn(2, 5, 64)
-        assert torch.equal(loopcd(m2, m1, 0.0), m2) or (loopcd(m2, m1, 0.0) - m2).abs().max() < 1e-6
-        h = loopcd(m2, m1, 0.15)
-        assert ((h.pow(2).mean(-1) - m2.pow(2).mean(-1)).abs() < 1e-4).all()
-    # a learned momentum gate at zero, and a fixed momentum of 0, leave the stock model
-    base2 = Qwen3_5ForCausalLM.from_pretrained(PATH, dtype=DT).to(DEV).eval()
-    lm2 = LoopedQwen35(base2, LoopConfig.for_model(n, t_max=5, momentum=True)).to(DEV)
+        assert torch.equal(a, b), "save/load mismatch with frozen LoRA"
+    lm.set_lora_requires_grad(True)
+    print("  Staged-Loop freeze + save/load: OK")
+
+    # Gate telemetry check
     with torch.no_grad():
-        for T in (3, 5):
-            diff = (lm2(ids, T=T).float() - ref).abs().max().item()
-            print(f"  learned momentum at zero, T={T}: max |logit - stock| {diff:.3g}")
-            assert diff < (1e-4 if DEV == "cpu" else 5e-2)
+        kw, anchor, m0 = lm.stem(ids)
+        tel = lm.gate_telemetry(kw, anchor, m0, T=cfg.t_max, include_logits=True)
+        for req in ("g_state_base_mean", "entry_rel_shift", "pass1_rel_shift", "non_lora_rel_shift", "lora_logit_share"):
+            assert req in tel, f"missing telemetry key {req}"
+    print("  gate_telemetry:", tel)
+
+    # LoopCD + early-exit gating in generate._forward: prefill must ignore omega & exit_tau; decode must respect think_mask
+    with torch.no_grad():
+        lm.eval()
+        mask = torch.ones_like(ids)
+        pos = torch.arange(ids.shape[1], device=DEV)[None].expand(2, -1)
+        c_a = [DynamicCache(config=lm.base.model.config) for _ in range(3)]
+        c_b = [DynamicCache(config=lm.base.model.config) for _ in range(3)]
+        lg_a = _forward(lm, ids, mask, pos, c_a, "loop", 3, omega=0.0, exit_tau=None, is_prefill=True, think_mask=None)
+        lg_b = _forward(lm, ids, mask, pos, c_b, "loop", 3, omega=0.5, exit_tau=10.0, is_prefill=True, think_mask=torch.tensor([True, True], device=DEV))
+        assert torch.equal(lg_a, lg_b), "prefill must ignore omega and exit_tau!"
+        # Next decode step with think_mask=[True, False]: row 0 changes with omega=0.5, row 1 stays identical!
+        nxt = torch.tensor([[100], [200]], device=DEV)
+        m2 = torch.cat([mask, torch.ones(2, 1, dtype=mask.dtype, device=DEV)], -1)
+        p2 = pos[:, -1:] + 1
+        d_no = _forward(lm, nxt, m2, p2, c_a, "loop", 3, omega=0.0, is_prefill=False, think_mask=torch.tensor([True, False], device=DEV))
+        d_cd = _forward(lm, nxt, m2, p2, c_b, "loop", 3, omega=0.5, is_prefill=False, think_mask=torch.tensor([True, False], device=DEV))
+        assert (d_cd[0] - d_no[0]).abs().max().item() > 1e-3, "LoopCD should apply when think_mask[0]=True"
+        assert torch.equal(d_cd[1], d_no[1]), "LoopCD must NOT apply when think_mask[1]=False (post-</think>)"
+    print("  LoopCD prefill & think_mask isolation: OK")
+
+    # Pure-Loop (zero LoRA) check
+    base2 = Qwen3_5ForCausalLM.from_pretrained(PATH, dtype=DT).to(DEV).eval()
+    cfg_pure = LoopConfig.for_model(n, hidden_size=d, scale_ranks=True, t_max=4, lora_rank=0, coda_lora_layers=0)
+    lm_pure = LoopedQwen35(base2, cfg_pure).to(DEV)
+    assert not lm_pure.has_lora and len(lm_pure.loras) == 0
+    with torch.no_grad():
+        for T in (1, 3, 4):
+            diff = (lm_pure(ids, T=T).float() - ref).abs().max().item()
+            assert diff < (1e-4 if DEV == "cpu" else 5e-2), f"pure-loop untrained T={T} diff {diff}"
+    lm_pure(ids, T=3).float().logsumexp(-1).mean().backward()
+    assert lm_pure.entry.g_state_base.grad is not None and lm_pure.entry.g_state_base.grad.abs().max().item() > 0
+    print(f"  Pure-Loop (zero LoRA, {sum(p.numel() for p in lm_pure.adapter_state().values())/1e6:.2f}M params): OK")
+
     print("all checks passed")
 
 

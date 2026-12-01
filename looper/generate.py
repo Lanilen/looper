@@ -34,10 +34,25 @@ def _nudged(ms, p, omega, anchor=None):
     return loopcd(ms[p], ms[p - 1], omega) if omega else ms[p]
 
 
-def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_tau=None, stats=None):
-    """Logits for the last position. exit_tau: run T passes but read each token out at the first pass p >= 1 whose
-    step ||m_p - m_{p-1}|| / ||m_p|| is below tau (else the last), nudged by omega if set (LoopCD at the exit); the
-    later passes still run, so their caches stay exact (a quality simulation of a per-token exit)."""
+def _apply_omega(ms, p, omega, think_mask=None):
+    """Apply LoopCD readout nudge at pass p only where `think_mask` (shape [B]) is True.
+    If `think_mask` is None or all-False, returns `ms[p]` unmodified."""
+    if not omega or think_mask is None or not bool(think_mask.any()):
+        return ms[p]
+    nudged = _nudged(ms, p, omega)
+    if bool(think_mask.all()):
+        return nudged
+    return torch.where(think_mask[:, None, None], nudged, ms[p])
+
+
+def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_tau=None, stats=None,
+             is_prefill=False, think_mask=None):
+    """Logits for the last position.
+    - Never applies LoopCD (`omega`) or `exit_tau` during prompt prefill (`is_prefill=True` or `ids.shape[1] > 1`),
+      keeping coda KV/DeltaNet prompt caches uncorrupted.
+    - During decode, LoopCD (`omega`) is gated strictly by `think_mask` (True only while inside <think>).
+    - `exit_tau`: run T passes during decode and read each token out at the first pass p >= 1 whose
+      step ||m_p - m_{p-1}|| / ||m_p|| is below tau (else the last), nudged by omega if thinking."""
     tm = lm.base.model
     emb = tm.embed_tokens(ids)
     pos = pos2d[None].expand(4, -1, -1)
@@ -46,6 +61,8 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_ta
     kw = {"pe": tm.rotary_emb(emb, pos3), "text_pos": text_pos,
           "masks": {"full_attention": M.create_causal_mask(**mk), "linear_attention": M.create_recurrent_attention_mask(**mk)}}
     cs, ce = lm.cfg.core_start, lm.cfg.core_end
+    prefill = bool(is_prefill or ids.shape[1] > 1)
+    eff_think_mask = None if prefill else think_mask
     h = emb
     for il in range(cs):
         h = lm._layer(il, h, kw, cache=caches[0])
@@ -57,21 +74,22 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_ta
     else:
         for il in range(cs, ce):
             h = lm._layer(il, h, kw, cache=caches[0])
-        ms = lm.passes(kw, anchor, h, T, caches=caches, momentum=momentum)
-        if exit_tau is not None and T >= 2:
+        rem_as = lm.cfg.t_max if (exit_tau is not None and not prefill) else None
+        ms = lm.passes(kw, anchor, h, T, caches=caches, momentum=momentum, rem_as=rem_as)
+        if exit_tau is not None and not prefill and T >= 2:
             steps = torch.stack([((ms[p].float() - ms[p - 1].float()).norm(dim=-1) /
                                   ms[p].float().norm(dim=-1).clamp_min(1e-6)) for p in range(1, T)])   # (T-1, B, L)
             settled = steps < exit_tau
             # the first settled pass (1-based index into ms), else the last
             first = torch.where(settled.any(0), settled.float().argmax(0) + 1, torch.full_like(steps[0], T - 1).long())
-            cand = torch.stack([_nudged(ms, p, omega) for p in range(1, T)])
+            cand = torch.stack([_apply_omega(ms, p, omega, eff_think_mask) for p in range(1, T)])
             idx = (first - 1)[None, ..., None].expand(1, *cand.shape[1:])
             out = cand.gather(0, idx)[0]
             if stats is not None:
                 stats.setdefault("exit", []).extend((first[:, -1] + 1).tolist())   # passes used, last position
                 stats.setdefault("steps", []).append(steps[:, :, -1].float().cpu())
         else:
-            out = _nudged(ms, T - 1, omega) if T >= 2 else ms[-1]
+            out = _apply_omega(ms, T - 1, omega, eff_think_mask) if T >= 2 else ms[-1]
         coda_lora = T > 1
     for il in range(ce, len(tm.layers)):
         out = lm._layer(il, out, kw, coda=coda_lora, cache=caches[0])
@@ -117,7 +135,9 @@ def generate(lm, tok, items, mode="loop", T=1, omega=0.0, thinking=True, max_new
         gen = torch.Generator(device=device).manual_seed(seed + b0)
         outs = [[] for _ in range(B)]
         done = torch.zeros(B, dtype=torch.bool, device=device)
-        logits = _forward(lm, ids, mask, pos, caches, mode, T, omega, momentum, exit_tau, None)
+        in_think = torch.full((B,), bool(thinking), dtype=torch.bool, device=device)
+        logits = _forward(lm, ids, mask, pos, caches, mode, T, omega, momentum, exit_tau, None,
+                          is_prefill=True, think_mask=None)
         last_pos = pos[:, -1]
         for step in range(max_new):
             nxt = _sample(logits, temp, top_p, top_k, gen)
@@ -128,11 +148,13 @@ def generate(lm, tok, items, mode="loop", T=1, omega=0.0, thinking=True, max_new
             done |= nxt == end
             if bool(done.all()):
                 break
+            in_think = in_think & (nxt != think_end)
             mask = torch.cat([mask, torch.ones(B, 1, dtype=mask.dtype, device=device)], -1)
             last_pos = last_pos + 1
             live = ~done
             st = {} if stats is not None else None
-            logits = _forward(lm, nxt[:, None], mask, last_pos[:, None], caches, mode, T, omega, momentum, exit_tau, st)
+            logits = _forward(lm, nxt[:, None], mask, last_pos[:, None], caches, mode, T, omega, momentum, exit_tau, st,
+                              is_prefill=False, think_mask=in_think)
             if st and "exit" in st:
                 stats.setdefault("exit", []).extend(e for e, l in zip(st["exit"], live.tolist()) if l)
                 stats.setdefault("steps", []).append(st["steps"][0][:, live.cpu()])

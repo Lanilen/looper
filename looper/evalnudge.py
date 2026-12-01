@@ -50,7 +50,7 @@ def main():
         items, check = [], bench.check
         for src in a.source.split("+"):
             items += bench.load(src, a.n)
-    cfg = LoopConfig(**json.load(open(a.loop.rsplit(".", 1)[0] + ".json")))
+    cfg = LoopConfig.from_dict(json.load(open(a.loop.rsplit(".", 1)[0] + ".json")))
     dev = os.environ.get("LOOPER_DEVICE", "cuda")      # cpu: a dry run (small --n / --max-new)
     base = Qwen3_5ForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to(dev).eval()
     lm = LoopedQwen35(base, cfg).to(dev)

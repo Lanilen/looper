@@ -75,19 +75,111 @@ def machine(rng, steps):
             f"only.\n\n" + "\n".join(lines)), str(regs["r0"])
 
 
+def pointer(rng, steps):
+    """Multi-hop permutation pointer chasing (no 0-hop or 1-hop shortcuts; chance floor = 1/n)."""
+    n = max(12, steps + 8)
+    perm = list(range(n))
+    rng.shuffle(perm)
+    nxt = {perm[i]: perm[(i + 1) % n] for i in range(n)}
+    start = perm[0]
+    cur = start
+    for _ in range(steps):
+        cur = nxt[cur]
+    items = list(nxt.items())
+    rng.shuffle(items)
+    chain = ", ".join(f"{k}->{v}" for k, v in items)
+    return (f"Follow the pointer map: {chain}.\n"
+            f"Start at node {start} and follow next {steps} times. Which node do you end on? "
+            f"Answer with the number only."), str(cur)
+
+
+def machine_v2(rng, steps):
+    """Modular register machine guaranteed to modify r0 at least twice (no untouched-register shortcut)."""
+    m = rng.choice([7, 11, 13])
+    regs = {r: rng.randint(0, m - 1) for r in ("r0", "r1", "r2")}
+    lines = [f"{r} = {v}" for r, v in regs.items()]
+    r0_hits = 0
+    for s in range(steps):
+        if steps - s <= 2 - r0_hits:
+            x = "r0"
+            y = rng.choice(["r1", "r2"])
+        else:
+            x, y = rng.sample(list(regs), 2)
+        if x == "r0":
+            r0_hits += 1
+        op = rng.choice(["add", "mul", "sub", "inc"])
+        if op == "inc":
+            lines.append(f"inc {x}")
+            regs[x] = (regs[x] + 1) % m
+        else:
+            lines.append(f"{op} {x}, {y}")
+            regs[x] = {"add": regs[x] + regs[y], "mul": regs[x] * regs[y], "sub": regs[x] - regs[y]}[op] % m
+    return (f"A machine works modulo {m}. Run the program and give the final value of r0. Answer with the number "
+            f"only.\n\n" + "\n".join(lines)), str(regs["r0"])
+
+
 GENS = {"trace": trace, "path": path, "machine": machine}
+GENS_V2 = {"pointer": pointer, "machine_v2": machine_v2}
+
+# Upstream jasontitus/loopedqwen general retention prompts (for KL-only retention batches)
+RETENTION_PROMPTS = [
+    'Reply with a JSON object only: set the tool "search" query to "mlx quantized matmul" and limit to 5.',
+    'Call the weather tool for Paris in Celsius. Output only the JSON tool call.',
+    'Emit a JSON object with keys "name" and "args" for a tool named "read_file" reading /etc/hosts.',
+    'Return a JSON array of three tool-call objects that: list the cwd, then read README.md, then run pytest.',
+    'Write a Python one-liner that reverses a list named xs in place.',
+    'Write a Python function `clamp(x, lo, hi)` with no imports.',
+    'Fix this Python line: `if x = 3:`',
+    'What does `len({"a": 1, "b": 2})` evaluate to?',
+    'Explain in one sentence why `a = b` does not copy a list in Python.',
+    'Write a regex that matches a lowercase hex color like #a1b2c3.',
+    'Write a SQL query selecting the 10 newest rows from a table `events` ordered by `ts`.',
+    'Give the git command to stage all modified tracked files.',
+    'Give the shell command to count lines in every .py file under src/.',
+    'What HTTP status code means "created"?',
+    'Write a JSON schema requiring an integer field "count" with minimum 0.',
+    'Output only the JSON: {"ok": true, "items": []}',
+    'Write a Python snippet that reads a JSON file path from argv[1] and prints the "id" field.',
+    'Name the Python exception raised by int("x").',
+    'Write a one-line Python expression that flattens [[1,2],[3]] one level.',
+    'Write a TypeScript type for an object with a string `id` and optional number `score`.',
+    'Give the curl command to POST {"a":1} as JSON to http://localhost:8000/x.',
+    'What is the time complexity of binary search on a sorted array of n items?',
+    'Write a Python context manager skeleton using contextlib.contextmanager.',
+    'Convert 0b101101 to decimal.',
+    'Write a bash test that succeeds only if file out.txt exists and is non-empty.',
+    'Give the Docker command to run image app:latest interactively with a shell.',
+    'Write a Python dataclass with fields name: str and count: int = 0.',
+    'Write a JSON object describing a function schema named "add" with two integer args a and b.',
+    'Output only the JSON tool call to delete key "tmp" from bucket "b1".',
+    'Write a Python list comprehension selecting even numbers from range(20).',
+    'What does `dict.get("k", 0)` return when "k" is absent?',
+    'Write the pytest assertion that checks two lists are equal.',
+    'Give the command to create a new git branch named feat/x and switch to it.',
+    'Write a Python snippet to atomically write text to a file via a temp file and os.replace.',
+    'Return only JSON: {"tool": "http_get", "args": {"url": "https://example.com"}}',
+    'Write a Python generator yielding the Fibonacci numbers indefinitely.',
+    'Explain the difference between `is` and `==` in one sentence.',
+    'Write a minimal FastAPI route returning {"ok": true} at GET /health.',
+    'Write a shell pipeline that prints the 5 largest files in the current directory.',
+    'Output only JSON: {"error": "not_found", "code": 404}',
+]
 
 
-def build(n_per_task, seed, steps=(3, 10)):
+def build(n_per_task, seed, steps=(3, 10), gens=None):
     rng = random.Random(seed)
     out = []
-    for name, gen in GENS.items():
+    for name, gen in (gens or GENS).items():
         for _ in range(n_per_task):
             k = rng.randint(*steps)
             p, a = gen(rng, k)
-            out.append({"task": name, "prompt": p, "answer": a, "steps": k})
+            out.append({"task": name, "prompt": p, "answer": a, "steps": k, "level": k})
     rng.shuffle(out)
     return out
+
+
+def build_v2(n_per_task, seed, steps=(3, 8)):
+    return build(n_per_task, seed, steps=steps, gens=GENS_V2)
 
 
 SPLITS = {"train": 0, "val": 1_000_000, "test": 2_000_000}

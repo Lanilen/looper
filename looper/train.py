@@ -1,16 +1,19 @@
 """Train a loop adapter on a frozen Qwen3.5 (the loopedqwen recipe, PyTorch).
 
-  python -m looper.train --model DIR --out RUN [--t-max 5] [--steps 1000] [--batch 8] [--accum 2] [--tasks N] ...
+  python -m looper.train --model DIR --out RUN [--t-max 4] [--steps 1000] [--batch 8] [--accum 2] ...
 
-A step: the prelude and pass 0 run without gradient (the detached stem); the stock model (the coda without its LoRA,
-from pass 0) is the teacher; a depth T is drawn from 2..t_max (weights --depth-weights, default favouring the small
-ones); passes 1..T-1 and the coda run with gradient (checkpointed a layer at a time). Loss = CE on the answer tokens at
-depth T + lam_kl * KL(teacher || student) over every position (top-k teacher log-probs plus a tail bucket). AdamW (two
-groups: gates/entry/mixers at --lr, LoRA at --lora-lr), clip 1.0, 5% warm-up then cosine to 0.1x.
-Every --eval-every steps: the depth curve on held-out tasks: teacher-forced answer exact-match and answer CE at
-T = 1..t_max (and T >= 3 with LoopCD at --omega). RUN/log.jsonl, RUN/adapter-STEP.safetensors.
+A step:
+- Prelude + pass 0 run without gradient (detached stem); stock T=1 (coda LoRA off) is the KL teacher.
+- Supervised microbatches: CE on answer tokens at depth T + (0.5 * lam_kl) * KL(teacher || student) on the
+  tail `kl_window` (default 256) answer tokens only (never prompt tokens!), plus optional one-sided
+  `</think>` stop guard (`--lam-stop`).
+- Optional general retention microbatches (`--ret-frac`, default 0.25): KL-only on the last `kl_window`
+  tokens at full `lam_kl`, across the same sampled depth T.
+- AdamW with name-based no-weight-decay on all norms, gates, and pass/rem tables; separate gradient clipping
+  for gate/entry/mixer params vs LoRA params; optional `--no-lora` (Pure-Loop) or `--freeze-lora-steps N`
+  (Staged-Loop); gate-opening telemetry logged every `--telemetry-every` steps.
 """
-import argparse, json, math, os, random, sys, time
+import argparse, json, math, os, random, time
 
 import torch
 import torch.nn.functional as F
@@ -31,11 +34,23 @@ def encode(tok, item, max_len):
     return ids, len(p)
 
 
+def encode_retention(tok, prompt_text, max_len):
+    msgs = [{"role": "user", "content": prompt_text}]
+    p = tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=False, tokenize=True)
+    p = list(p["input_ids"] if hasattr(p, "keys") else p)
+    return p[-max_len:]
+
+
 def batches(tok, items, batch, max_len, rng):
     while True:
         rng.shuffle(items)
         for i in range(0, len(items) - batch + 1, batch):
             yield [encode(tok, it, max_len) for it in items[i:i + batch]]
+
+
+def ret_batches(tok, prompts, batch, max_len, rng):
+    while True:
+        yield [encode_retention(tok, rng.choice(prompts), max_len) for _ in range(batch)]
 
 
 def split_tokens(enc, budget):
@@ -52,57 +67,135 @@ def split_tokens(enc, budget):
     return out + [cur]
 
 
-def collate(enc, pad, dev):
+def collate(enc, pad, dev, kl_window=256):
+    """Collate supervised items into (x, tgt, kl_mask).
+    - tgt[b, t] = next token id at answer positions (P-1 .. len(ids)-2), else -100.
+    - kl_mask[b, t] = True ONLY on the last `kl_window` answer positions per item (strict subset of tgt != -100).
+      Prompt tokens are NEVER included in supervised KL (matching upstream train_loop.py)."""
     L = max(len(ids) for ids, _ in enc)
     x = torch.full((len(enc), L), pad, dtype=torch.long)
-    tgt = torch.full((len(enc), L), -100, dtype=torch.long)   # tgt[b, t] = token at t+1 if it is an answer token
-    valid = torch.zeros(len(enc), L, dtype=torch.bool)        # positions that predict a real next token
+    tgt = torch.full((len(enc), L), -100, dtype=torch.long)
+    kl_mask = torch.zeros(len(enc), L, dtype=torch.bool)
     for b, (ids, P) in enumerate(enc):
-        x[b, :len(ids)] = torch.tensor(ids)
-        tgt[b, P - 1:len(ids) - 1] = torch.tensor(ids[P:])
-        valid[b, :len(ids) - 1] = True
-    return x.to(dev), tgt.to(dev), valid.to(dev)
+        n = len(ids)
+        x[b, :n] = torch.tensor(ids)
+        if P < n:
+            start = P - 1
+            end = n - 1
+            tgt[b, start:end] = torch.tensor(ids[P:n])
+            kl_start = max(start, end - kl_window) if kl_window > 0 else start
+            kl_mask[b, kl_start:end] = True
+    return x.to(dev), tgt.to(dev), kl_mask.to(dev)
 
 
-def topk_teacher(logits, k):
+def collate_retention(enc_ids, pad, dev, kl_window=256):
+    """Collate retention prompt token sequences into (x, kl_mask) covering the last `kl_window` positions."""
+    L = max(len(ids) for ids in enc_ids)
+    x = torch.full((len(enc_ids), L), pad, dtype=torch.long)
+    kl_mask = torch.zeros(len(enc_ids), L, dtype=torch.bool)
+    for b, ids in enumerate(enc_ids):
+        n = len(ids)
+        x[b, :n] = torch.tensor(ids)
+        end = max(1, n - 1)
+        kl_start = max(0, end - kl_window) if kl_window > 0 else 0
+        kl_mask[b, kl_start:end] = True
+    return x.to(dev), kl_mask.to(dev)
+
+
+def topk_teacher(logits, k, stop_token_id=None):
     lp = logits.float().log_softmax(-1)
-    v, i = lp.topk(k, -1)
-    return v, i
+    v, i = lp.topk(min(k, lp.shape[-1]), -1)
+    stop_lp = lp[..., stop_token_id] if stop_token_id is not None else None
+    return v, i, stop_lp
 
 
-def kl_topk(t_v, t_i, s_logits):
-    """KL(teacher || student) over the teacher's top-k plus one tail bucket, per position."""
-    s_lp = s_logits.float().log_softmax(-1)
-    s_k = s_lp.gather(-1, t_i)
+def kl_topk(t_v, t_i, s_logits, stop_token_id=None, t_stop_lp=None, lam_stop=0.0):
+    """KL(teacher || student) over teacher's top-k plus clamped residual tail bucket,
+    plus optional one-sided </think> stopping-token KL guard (upstream v3.1 Fix 1)."""
+    s_f = s_logits.float()
+    s_lse = s_f.logsumexp(-1, keepdim=True)
+    s_k = s_f.gather(-1, t_i) - s_lse
     p = t_v.exp()
-    p_tail = (1 - p.sum(-1)).clamp_min(1e-7)
-    q_tail = (1 - s_k.exp().sum(-1)).clamp_min(1e-7)
-    return (p * (t_v - s_k)).sum(-1) + p_tail * (p_tail.log() - q_tail.log())
+    kl_top = (p * (t_v - s_k)).sum(-1)
+    p_tail = (1.0 - p.sum(-1)).clamp_min(1e-7)
+    s_prob_sum = s_k.exp().sum(-1).clamp_max(1.0 - 1e-7)
+    q_tail = (1.0 - s_prob_sum).clamp_min(1e-7)
+    kl_tail = (p_tail * (p_tail.log() - q_tail.log())).clamp_min(0.0)
+    kl = kl_top + kl_tail
+    if stop_token_id is not None and t_stop_lp is not None and lam_stop > 0.0:
+        s_stop_lp = s_f[..., stop_token_id] - s_lse[..., 0]
+        excess = F.relu(s_stop_lp - t_stop_lp)
+        kl = kl + lam_stop * (excess * excess)
+    return kl
 
 
 CHUNK = 512   # positions a chunk: logits over the 248k vocabulary are ~0.5 GB a chunk in fp32
 
 
-def chunked_losses(lm, h, tgt, t_v, t_i):
-    """CE (answer tokens) and KL (every position), a chunk of positions at a time, each chunk's logits recomputed in
-    backward (never all of them alive at once)."""
-    n_ce = (tgt != -100).sum().clamp_min(1)
+def chunked_supervised_losses(lm, h_ans, tg_ans, kl_in_ans, t_v, t_i,
+                              stop_token_id=None, t_stop_lp=None, lam_stop=0.0):
+    """Compute CE on all answer positions `h_ans` and KL only where `kl_in_ans` is True,
+    running lm_head once per chunk (checkpointed so full-vocab logits are never all alive at once)."""
+    n_ce = max(1, len(h_ans))
+    n_kl = int(kl_in_ans.sum().item()) if (kl_in_ans is not None and t_v is not None) else 0
 
-    def part(hc, tc, vc, ic):
+    def part_ce_only(hc, tc):
         lg = lm.base.lm_head(hc).float()
-        ce_sum = F.cross_entropy(lg, tc, ignore_index=-100, reduction="sum")
-        return ce_sum, kl_topk(vc, ic, lg).sum()
+        return F.cross_entropy(lg, tc, reduction="sum")
 
-    ce, kl = 0.0, 0.0
-    for i in range(0, len(h), CHUNK):
-        c, k = checkpoint(part, h[i:i + CHUNK], tgt[i:i + CHUNK], t_v[i:i + CHUNK], t_i[i:i + CHUNK], use_reentrant=False)
-        ce, kl = ce + c, kl + k
-    return ce / n_ce, kl / len(h)
+    def part_ce_kl(hc, tc, km, vc, ic, slp):
+        lg = lm.base.lm_head(hc).float()
+        ce_sum = F.cross_entropy(lg, tc, reduction="sum")
+        kl_sum = kl_topk(vc, ic, lg[km], stop_token_id=stop_token_id, t_stop_lp=slp, lam_stop=lam_stop).sum()
+        return ce_sum, kl_sum
+
+    ce_tot = torch.zeros((), device=h_ans.device, dtype=torch.float32)
+    kl_tot = torch.zeros((), device=h_ans.device, dtype=torch.float32)
+    kl_off = 0
+    for i in range(0, len(h_ans), CHUNK):
+        hc = h_ans[i:i + CHUNK]
+        tc = tg_ans[i:i + CHUNK]
+        if n_kl > 0:
+            km = kl_in_ans[i:i + CHUNK]
+            k_cnt = int(km.sum().item())
+        else:
+            km, k_cnt = None, 0
+        if k_cnt > 0:
+            vc = t_v[kl_off:kl_off + k_cnt]
+            ic = t_i[kl_off:kl_off + k_cnt]
+            slp = t_stop_lp[kl_off:kl_off + k_cnt] if t_stop_lp is not None else None
+            kl_off += k_cnt
+            c, k = checkpoint(part_ce_kl, hc, tc, km, vc, ic, slp, use_reentrant=False)
+            ce_tot = ce_tot + c
+            kl_tot = kl_tot + k
+        else:
+            c = checkpoint(part_ce_only, hc, tc, use_reentrant=False)
+            ce_tot = ce_tot + c
+    return ce_tot / n_ce, (kl_tot / n_kl if n_kl > 0 else kl_tot)
+
+
+def chunked_kl_only(lm, h_kl, t_v, t_i):
+    """Checkpointed KL-only loss for retention batches."""
+    n_kl = max(1, len(h_kl))
+
+    def part(hc, vc, ic):
+        lg = lm.base.lm_head(hc).float()
+        return kl_topk(vc, ic, lg).sum()
+
+    kl_tot = torch.zeros((), device=h_kl.device, dtype=torch.float32)
+    for i in range(0, len(h_kl), CHUNK):
+        kl_tot = kl_tot + checkpoint(part, h_kl[i:i + CHUNK], t_v[i:i + CHUNK], t_i[i:i + CHUNK], use_reentrant=False)
+    return kl_tot / n_kl
 
 
 def sample_depth(rng, t_max, weights):
     ts = list(range(2, t_max + 1))
-    w = weights[:len(ts)] if weights else [1.0 / (t - 1) for t in ts]
+    if weights:
+        w = weights[:len(ts)]
+    elif t_max == 4:
+        w = [0.45, 0.385, 0.165]   # upstream jasontitus Stage 1A distribution
+    else:
+        w = [1.0 / (t - 1) for t in ts]
     return rng.choices(ts, weights=w)[0]
 
 
@@ -129,14 +222,14 @@ def depth_curve(lm, tok, items, dev, t_max, omega, batch=16, max_len=1024):
         x, tgt, _ = collate([encode(tok, it, max_len) for it in chunk], tok.pad_token_id or 0, dev)
         kw, anchor, m0 = lm.stem(x)
         variants = [(T, 0.0) for T in range(1, t_max + 1)] + [(T, omega) for T in range(3, t_max + 1) if omega]
-        variants.append(("1L", 0.0))
+        if lm.has_lora:
+            variants.append(("1L", 0.0))
         cache = {}
         for T, om in variants:
             if T == "1L":
                 normed, _ = lm.coda(kw, lm.core_with_lora(kw, anchor), lora=True)
                 _score(rows, lm, normed, tgt, chunk, T, om)
                 continue
-            # the slot indices depend on T (remaining passes), so each depth runs its own passes
             if T not in cache:
                 cache[T] = lm.passes(kw, anchor, m0, T)
             ms = cache[T]
@@ -153,40 +246,85 @@ def depth_curve(lm, tok, items, dev, t_max, omega, batch=16, max_len=1024):
     return out
 
 
+def _load_direct_source(source, split, n, sr):
+    if source == "tasks":
+        return T_.build(n, T_.SPLITS[split], sr)
+    if source == "v2":
+        return T_.build_v2(n, T_.SPLITS[split], sr)
+    from looper import bench
+    items = []
+    for part in source.split("+"):
+        if part in ("rg", "rg_chain", "v2"):
+            items += bench.load(f"{part}:{split}", n)
+        else:
+            items += bench.load(part, n)
+    return items
+
+
+def _lr_mult(step, total_steps, start_step=1):
+    if step < start_step:
+        return 0.0
+    rel = step - start_step + 1
+    span = max(1, total_steps - start_step + 1)
+    warm = max(1, int(0.05 * span))
+    if rel <= warm:
+        return rel / warm
+    return 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (rel - warm) / max(1, span - warm)))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--t-max", type=int, default=5)
-    ap.add_argument("--depth-weights", default="", help="comma weights for T=2..t_max (default 1/(T-1))")
+    ap.add_argument("--t-max", type=int, default=4)
+    ap.add_argument("--depth-weights", default="", help="comma weights for T=2..t_max (default upstream [0.45,0.385,0.165] at t_max=4)")
     ap.add_argument("--steps", type=int, default=1000)
     ap.add_argument("--batch", type=int, default=8)
     ap.add_argument("--accum", type=int, default=2)
     ap.add_argument("--max-len", type=int, default=1024)
     ap.add_argument("--max-tokens", type=int, default=0, help="split each batch so a micro-batch pads to at most this many tokens")
-    ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--lora-lr", type=float, default=1e-4)
-    ap.add_argument("--lam-kl", type=float, default=0.15)
+    ap.add_argument("--lr", type=float, default=1e-4, help="learning rate for gates, workspace entry, and cross-pass mixers")
+    ap.add_argument("--lora-lr", type=float, default=3e-5, help="learning rate for core and coda LoRA")
+    ap.add_argument("--lam-kl", type=float, default=0.10, help="KL weight (0.5x on supervised answer tail, 1.0x on retention)")
+    ap.add_argument("--kl-window", type=int, default=256, help="max tail answer/retention tokens for KL")
     ap.add_argument("--kl-topk", type=int, default=128)
-    ap.add_argument("--omega", type=float, default=0.15)
+    ap.add_argument("--lam-stop", type=float, default=0.0, help="one-sided </think> stop guard weight (0.50 for thinking SFT)")
+    ap.add_argument("--ret-frac", type=float, default=0.25, help="fraction of microbatches using KL-only general retention prompts")
+    ap.add_argument("--omega", type=float, default=0.0, help="LoopCD omega for direct eval curve (0.0 for direct tasks)")
     ap.add_argument("--tasks", type=int, default=4000, help="training items per task")
     ap.add_argument("--val", type=int, default=100, help="held-out items per task for the depth curve")
-    ap.add_argument("--steps-range", default="3,10")
+    ap.add_argument("--steps-range", default="3,8")
     ap.add_argument("--eval-every", type=int, default=200)
+    ap.add_argument("--telemetry-every", type=int, default=50)
     ap.add_argument("--ckpt-every", type=int, default=500)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--device", default="cuda")
-    ap.add_argument("--anytime", action="store_true", help="CE + KL at every depth 2..T and a monotone margin "
-                    "(each depth's CE below (1 - mono_rel) x the one before; depth 1 = stock): every pass a valid exit")
+    # Architecture overrides
+    ap.add_argument("--core-start", type=int, default=None)
+    ap.add_argument("--core-end", type=int, default=None)
+    ap.add_argument("--coda-lora-layers", type=int, default=None)
+    ap.add_argument("--lora-rank", type=int, default=None)
+    ap.add_argument("--lora-alpha", type=float, default=None)
+    ap.add_argument("--entry-rank", type=int, default=None)
+    ap.add_argument("--mixer-rank", type=int, default=None)
+    ap.add_argument("--scale-ranks", action="store_true", help="scale adapter ranks proportionally to hidden_size vs 27B (d=5120)")
+    ap.add_argument("--no-lora", action="store_true", help="Pure-Loop ablation: disable core and coda LoRA (lora_rank=0)")
+    ap.add_argument("--freeze-lora-steps", type=int, default=0, help="Staged-Loop: freeze LoRA for first N steps so gates open first")
+    ap.add_argument("--no-separate-clip", action="store_true", help="disable separate grad clipping for gates vs LoRA")
+    # Training modes
+    ap.add_argument("--anytime", action="store_true", help="CE + KL at every depth 2..T and a monotone hinge margin (detached prev)")
     ap.add_argument("--lam-mono", type=float, default=0.8)
     ap.add_argument("--mono-rel", type=float, default=0.02)
     ap.add_argument("--momentum", action="store_true", help="a learned per-pass over-relaxation gate (zero init)")
-    ap.add_argument("--traces", help="train on self-distilled traces (looper.traces) instead of the direct tasks")
-    ap.add_argument("--source", default="tasks", help="direct-answer items: tasks (our puzzles) or rg (looper.bench's "
-                    "Reasoning Gym tasks: --tasks items a task from rg:train, --val from rg:val)")
+    ap.add_argument("--traces", help="train on self-distilled traces (looper.traces) instead of direct tasks")
+    ap.add_argument("--eval-direct", action="store_true", help="also run direct depth_curve when --traces is set")
+    ap.add_argument("--source", default="v2", help="direct-answer items: tasks, v2 (pointer+machine_v2), rg, rg_chain, or +-joined")
     ap.add_argument("--control", action="store_true",
                     help="no loop: the same LoRA on the core (once) and the coda at depth 1, to separate fine-tuning from depth")
     a = ap.parse_args()
+
+    if a.control and a.no_lora:
+        raise SystemExit("--control requires LoRA; cannot combine with --no-lora")
 
     from transformers import AutoTokenizer, Qwen3_5ForCausalLM
     torch.manual_seed(a.seed)
@@ -195,86 +333,209 @@ def main():
     dev = a.device
     tok = AutoTokenizer.from_pretrained(a.model)
     base = Qwen3_5ForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to(dev)
-    cfg = LoopConfig.for_model(base.config.num_hidden_layers, t_max=a.t_max, momentum=a.momentum)
+    cfg_kw = {"t_max": a.t_max, "momentum": a.momentum}
+    if a.coda_lora_layers is not None:
+        cfg_kw["coda_lora_layers"] = a.coda_lora_layers
+    if a.lora_rank is not None:
+        cfg_kw["lora_rank"] = a.lora_rank
+    if a.lora_alpha is not None:
+        cfg_kw["lora_alpha"] = a.lora_alpha
+    if a.entry_rank is not None:
+        cfg_kw["entry_rank"] = a.entry_rank
+    if a.mixer_rank is not None:
+        cfg_kw["mixer_rank"] = a.mixer_rank
+    if a.no_lora:
+        cfg_kw["lora_rank"] = 0
+        cfg_kw["coda_lora_layers"] = 0
+    cfg = LoopConfig.for_model(
+        base.config.num_hidden_layers,
+        interval=getattr(base.config, "full_attention_interval", 4),
+        hidden_size=base.config.hidden_size,
+        scale_ranks=a.scale_ranks,
+        **cfg_kw,
+    )
+    if a.core_start is not None:
+        cfg.core_start = a.core_start
+    if a.core_end is not None:
+        cfg.core_end = a.core_end
     lm = LoopedQwen35(base, cfg).to(dev)
     lm.train()
     base.eval()   # no dropout in the frozen model
     sr = tuple(int(x) for x in a.steps_range.split(","))
-    if a.source == "rg":
-        from looper import bench
-        train = [json.loads(l) for l in open(a.traces)] if a.traces else bench.load("rg:train", a.tasks)
-        val = bench.load("rg:val", a.val)
+    if a.traces:
+        train = [json.loads(l) for l in open(a.traces)]
+        val = _load_direct_source(a.source, "val", a.val, sr) if a.eval_direct else []
     else:
-        train = [json.loads(l) for l in open(a.traces)] if a.traces else T_.build(a.tasks, T_.SPLITS["train"], sr)
-        val = T_.build(a.val, T_.SPLITS["val"], sr)
+        train = _load_direct_source(a.source, "train", a.tasks, sr)
+        val = _load_direct_source(a.source, "val", a.val, sr)
     weights = [float(x) for x in a.depth_weights.split(",")] if a.depth_weights else None
 
     params = lm.adapter_state()
-    lora = [p for k, p in params.items() if "lora_" in k or "pass_delta" in k or "rem_delta" in k]
-    rest = [p for k, p in params.items() if not ("lora_" in k or "pass_delta" in k or "rem_delta" in k)]
-    decay = lambda ps: [p for p in ps if p.ndim == 2]
-    nodecay = lambda ps: [p for p in ps if p.ndim != 2]
-    opt = torch.optim.AdamW([
-        {"params": decay(rest), "lr": a.lr, "weight_decay": 0.01},
-        {"params": nodecay(rest), "lr": a.lr, "weight_decay": 0.0},
-        {"params": decay(lora), "lr": a.lora_lr, "weight_decay": 0.01},
-        {"params": nodecay(lora), "lr": a.lora_lr, "weight_decay": 0.0},
-    ])
+    gate_wd, gate_nowd, lora_wd, lora_nowd = [], [], [], []
+    for k, p in params.items():
+        no_wd = LoopedQwen35.is_no_weight_decay_key(k)
+        if LoopedQwen35.is_lora_key(k):
+            (lora_nowd if no_wd else lora_wd).append(p)
+        else:
+            (gate_nowd if no_wd else gate_wd).append(p)
+    groups = []
+    if gate_wd:
+        groups.append({"name": "gate_wd", "kind": "gate", "params": gate_wd, "lr": a.lr, "weight_decay": 0.01})
+    if gate_nowd:
+        groups.append({"name": "gate_nowd", "kind": "gate", "params": gate_nowd, "lr": a.lr, "weight_decay": 0.0})
+    if lora_wd:
+        groups.append({"name": "lora_wd", "kind": "lora", "params": lora_wd, "lr": a.lora_lr, "weight_decay": 0.01})
+    if lora_nowd:
+        groups.append({"name": "lora_nowd", "kind": "lora", "params": lora_nowd, "lr": a.lora_lr, "weight_decay": 0.0})
+    opt = torch.optim.AdamW(groups)
     base_lrs = [g["lr"] for g in opt.param_groups]
-    warm = max(1, int(0.05 * a.steps))
-    log = open(f"{a.out}/log.jsonl", "a")
-    json.dump({"args": vars(a), "cfg": cfg.__dict__, "adapter_params": sum(p.numel() for p in params.values())},
-              log); log.write("\n"); log.flush()
-    print(f"core [{cfg.core_start}, {cfg.core_end}), t_max {cfg.t_max}, adapter "
-          f"{sum(p.numel() for p in params.values()) / 1e6:.2f}M, {len(train)} train items", flush=True)
+    gate_params = gate_wd + gate_nowd
+    lora_params = lora_wd + lora_nowd
 
-    curve = depth_curve(lm, tok, val, dev, a.t_max, a.omega)
-    print("step 0 depth curve:", json.dumps(curve), flush=True)
-    log.write(json.dumps({"step": 0, "curve": curve}) + "\n"); log.flush()
+    if a.freeze_lora_steps > 0 and lm.has_lora and not a.control:
+        lm.set_lora_requires_grad(False)
+
+    stop_token_id = None
+    if a.lam_stop > 0.0:
+        st_ids = tok.encode("</think>", add_special_tokens=False)
+        if st_ids:
+            stop_token_id = int(st_ids[-1])
+
+    log = open(f"{a.out}/log.jsonl", "a")
+    meta = {
+        "args": vars(a), "cfg": cfg.__dict__,
+        "adapter_params": sum(p.numel() for p in params.values()),
+        "gate_params": sum(p.numel() for p in gate_params),
+        "lora_params": sum(p.numel() for p in lora_params),
+        "stop_token_id": stop_token_id,
+    }
+    json.dump(meta, log); log.write("\n"); log.flush()
+    print(f"core [{cfg.core_start}, {cfg.core_end}), coda_lora {cfg.coda_lora_layers}, t_max {cfg.t_max}, "
+          f"ranks (lora={cfg.lora_rank}, entry={cfg.entry_rank}, mix={cfg.mixer_rank}), "
+          f"adapter {meta['adapter_params']/1e6:.2f}M (gate {meta['gate_params']/1e6:.2f}M, lora {meta['lora_params']/1e6:.2f}M), "
+          f"{len(train)} train items", flush=True)
+
+    pad = tok.pad_token_id or 0
+    probe_items = (val[:4] if val else train[:4])
+    probe_x, _, _ = collate([encode(tok, it, min(a.max_len, 1024)) for it in probe_items], pad, dev, a.kl_window)
+    with torch.no_grad():
+        probe_kw, probe_anchor, probe_m0 = lm.stem(probe_x)
+
+    if val:
+        curve = depth_curve(lm, tok, val, dev, a.t_max, a.omega)
+        print("step 0 depth curve:", json.dumps(curve), flush=True)
+        log.write(json.dumps({"step": 0, "curve": curve}) + "\n"); log.flush()
 
     it = batches(tok, train, a.batch, a.max_len, rng)
-    pad = tok.pad_token_id or 0
+    ret_it = ret_batches(tok, T_.RETENTION_PROMPTS, min(a.batch, 4), min(a.max_len, 512), rng)
     t0 = time.time()
+    lora_start = (a.freeze_lora_steps + 1) if (a.freeze_lora_steps > 0 and not a.control) else 1
+
     for step in range(1, a.steps + 1):
-        f = step / warm if step <= warm else 0.1 + 0.9 * 0.5 * (1 + math.cos(math.pi * (step - warm) / max(1, a.steps - warm)))
-        for g, lr in zip(opt.param_groups, base_lrs):
-            g["lr"] = lr * f
-        stats = {"ce": 0.0, "kl": 0.0, "T": []}
+        if a.freeze_lora_steps > 0 and not a.control and step == lora_start and lm.has_lora:
+            lm.set_lora_requires_grad(True)
+            print(f"step {step}: unfroze LoRA parameters", flush=True)
+
+        f_gate = _lr_mult(step, a.steps, 1)
+        f_lora = _lr_mult(step, a.steps, lora_start)
+        for g, blr in zip(opt.param_groups, base_lrs):
+            g["lr"] = blr * (f_lora if g["kind"] == "lora" else f_gate)
+
+        stats = {"ce": 0.0, "kl": 0.0, "ret_kl": 0.0, "T": [], "n_ret": 0}
+        sup_weight_sum = 0.0
+        ret_weight_sum = 0.0
         for _ in range(a.accum):
-            batch = next(it)
             T = 1 if a.control else sample_depth(rng, a.t_max, weights)
             stats["T"].append(T)
-            for sub in split_tokens(batch, a.max_tokens):
-                share = len(sub) / len(batch) / a.accum
-                x, tgt, valid = collate(sub, pad, dev)
-                tg = tgt[valid]
+            is_ret = (a.ret_frac > 0.0 and a.lam_kl > 0.0 and rng.random() < a.ret_frac)
+            if is_ret:
+                stats["n_ret"] += 1
+                rb = next(ret_it)
+                share = 1.0 / a.accum
+                x, kl_mask = collate_retention(rb, pad, dev, a.kl_window)
                 with torch.no_grad():
                     kw, anchor, m0 = lm.stem(x)
                     t_norm, _ = lm.coda(kw, m0, lora=False)
-                    t_flat = t_norm[valid]
-                    tops, ce0 = [], 0.0
+                    t_flat = t_norm[kl_mask]
+                    tops = []
                     for i in range(0, len(t_flat), CHUNK):
                         lg = lm.base.lm_head(t_flat[i:i + CHUNK])
-                        tops.append(topk_teacher(lg, a.kl_topk))
-                        ce0 += F.cross_entropy(lg.float(), tg[i:i + CHUNK], ignore_index=-100, reduction="sum")
-                    ce0 = ce0 / (tg != -100).sum().clamp_min(1)          # the stock model's CE (depth 1)
-                    t_v, t_i = torch.cat([v for v, _ in tops]), torch.cat([i for _, i in tops])
+                        v, idx, _ = topk_teacher(lg, a.kl_topk)
+                        tops.append((v, idx))
+                    t_v = torch.cat([v for v, _ in tops])
+                    t_i = torch.cat([idx for _, idx in tops])
                     del t_norm, t_flat, tops
                 if a.control:
                     s_norm, _ = lm.coda(kw, lm.core_with_lora(kw, anchor, ckpt=True), lora=True, ckpt=True)
-                    ce, kl = chunked_losses(lm, s_norm[valid], tg, t_v, t_i)
-                    loss = ce + a.lam_kl * kl
+                else:
+                    ms = lm.passes(kw, anchor, m0, T, ckpt=True)
+                    s_norm, _ = lm.coda(kw, ms[-1], lora=True, ckpt=True)
+                    del ms
+                rkl = chunked_kl_only(lm, s_norm[kl_mask], t_v, t_i)
+                loss = a.lam_kl * rkl
+                (loss * share).backward()
+                stats["ret_kl"] += rkl.item() * share
+                ret_weight_sum += share
+                del s_norm, rkl, kw, anchor, m0, loss
+                continue
+
+            batch = next(it)
+            for sub in split_tokens(batch, a.max_tokens):
+                share = len(sub) / len(batch) / a.accum
+                x, tgt, kl_mask = collate(sub, pad, dev, a.kl_window)
+                ce_mask = tgt != -100
+                if not bool(ce_mask.any()):
+                    continue
+                tg_ans = tgt[ce_mask]
+                kl_in_ans = kl_mask[ce_mask]
+                need_kl = a.lam_kl > 0.0 and bool(kl_in_ans.any())
+                with torch.no_grad():
+                    kw, anchor, m0 = lm.stem(x)
+                    t_v = t_i = t_stop_lp = None
+                    ce0 = None
+                    if need_kl or a.anytime:
+                        t_norm, _ = lm.coda(kw, m0, lora=False)
+                        if a.anytime:
+                            t_ans = t_norm[ce_mask]
+                            ce0_sum = 0.0
+                            for i in range(0, len(t_ans), CHUNK):
+                                lg = lm.base.lm_head(t_ans[i:i + CHUNK]).float()
+                                ce0_sum += F.cross_entropy(lg, tg_ans[i:i + CHUNK], reduction="sum").item()
+                            ce0 = torch.tensor(ce0_sum / max(1, len(t_ans)), device=dev, dtype=torch.float32)
+                        if need_kl:
+                            t_kl = t_norm[kl_mask]
+                            tops = []
+                            for i in range(0, len(t_kl), CHUNK):
+                                lg = lm.base.lm_head(t_kl[i:i + CHUNK])
+                                tops.append(topk_teacher(lg, a.kl_topk, stop_token_id=stop_token_id))
+                            t_v = torch.cat([v for v, _, _ in tops])
+                            t_i = torch.cat([idx for _, idx, _ in tops])
+                            if stop_token_id is not None:
+                                t_stop_lp = torch.cat([slp for _, _, slp in tops])
+                            del t_kl, tops
+                        del t_norm
+
+                sup_kl_w = 0.5 * a.lam_kl   # matches upstream train_loop.py (0.5 * lam_kl on supervised answer tail)
+                if a.control:
+                    s_norm, _ = lm.coda(kw, lm.core_with_lora(kw, anchor, ckpt=True), lora=True, ckpt=True)
+                    ce, kl = chunked_supervised_losses(
+                        lm, s_norm[ce_mask], tg_ans, kl_in_ans if need_kl else None, t_v, t_i,
+                        stop_token_id=stop_token_id, t_stop_lp=t_stop_lp, lam_stop=a.lam_stop,
+                    )
+                    loss = ce + sup_kl_w * kl
                 elif a.anytime:
-                    # every depth 2..T is a readout (the earlier ones with passes still to come: the exit's view);
-                    # each must beat the one before by mono_rel of its CE (depth 1 = the stock model)
                     ms = lm.passes(kw, anchor, m0, T, ckpt=True)
                     loss, prev, ces = 0.0, ce0, []
                     for p_ in range(1, T):
                         s_norm, _ = lm.coda(kw, ms[p_], lora=True, ckpt=True)
-                        ce_p, kl_p = chunked_losses(lm, s_norm[valid], tg, t_v, t_i)
-                        loss = loss + (ce_p + a.lam_kl * kl_p) / (T - 1)
-                        loss = loss + a.lam_mono * F.relu(ce_p - (1 - a.mono_rel) * prev)
-                        prev = ce_p
+                        ce_p, kl_p = chunked_supervised_losses(
+                            lm, s_norm[ce_mask], tg_ans, kl_in_ans if need_kl else None, t_v, t_i,
+                            stop_token_id=stop_token_id, t_stop_lp=t_stop_lp, lam_stop=a.lam_stop,
+                        )
+                        loss = loss + (ce_p + sup_kl_w * kl_p) / (T - 1)
+                        # Detach `prev` so hinge improves pass p_ instead of pushing earlier pass p_-1 upward!
+                        loss = loss + a.lam_mono * F.relu(ce_p - (1.0 - a.mono_rel) * prev.detach())
+                        prev = ce_p.detach()
                         ces.append(round(ce_p.item(), 4))
                     stats.setdefault("ce_d", []).append([round(ce0.item(), 4)] + ces)
                     ce, kl = ce_p, kl_p
@@ -283,23 +544,54 @@ def main():
                     ms = lm.passes(kw, anchor, m0, T, ckpt=True)
                     s_norm, _ = lm.coda(kw, ms[-1], lora=True, ckpt=True)
                     del ms
-                    ce, kl = chunked_losses(lm, s_norm[valid], tg, t_v, t_i)
-                    loss = ce + a.lam_kl * kl
+                    ce, kl = chunked_supervised_losses(
+                        lm, s_norm[ce_mask], tg_ans, kl_in_ans if need_kl else None, t_v, t_i,
+                        stop_token_id=stop_token_id, t_stop_lp=t_stop_lp, lam_stop=a.lam_stop,
+                    )
+                    loss = ce + sup_kl_w * kl
                 (loss * share).backward()
                 stats["ce"] += ce.item() * share
                 stats["kl"] += kl.item() * share
+                sup_weight_sum += share
                 del s_norm, ce, kl, kw, anchor, m0, loss
-        gn = torch.nn.utils.clip_grad_norm_(list(params.values()), 1.0).item()
+
+        if a.no_separate_clip:
+            active = [p for p in params.values() if p.requires_grad and p.grad is not None]
+            gn = torch.nn.utils.clip_grad_norm_(active, 1.0).item() if active else 0.0
+            gn_gate, gn_lora = gn, 0.0
+        else:
+            active_g = [p for p in gate_params if p.requires_grad and p.grad is not None]
+            active_l = [p for p in lora_params if p.requires_grad and p.grad is not None]
+            gn_gate = torch.nn.utils.clip_grad_norm_(active_g, 1.0).item() if active_g else 0.0
+            gn_lora = torch.nn.utils.clip_grad_norm_(active_l, 1.0).item() if active_l else 0.0
+            gn = math.hypot(gn_gate, gn_lora)
+
         opt.step()
         opt.zero_grad(set_to_none=True)
-        rec = {"step": step, "ce": round(stats["ce"], 4), "kl": round(stats["kl"], 5), "T": stats["T"],
-               **({"ce_d": stats["ce_d"]} if "ce_d" in stats else {}),
-               "gnorm": round(gn, 3), "lr_f": round(f, 4), "s": round(time.time() - t0, 1),
-               "mem_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if dev == "cuda" else None}
+        rec = {
+            "step": step,
+            "ce": round(stats["ce"] / sup_weight_sum, 4) if sup_weight_sum > 0 else None,
+            "kl": round(stats["kl"] / sup_weight_sum, 5) if sup_weight_sum > 0 else None,
+            **({"ret_kl": round(stats["ret_kl"] / ret_weight_sum, 5)} if ret_weight_sum > 0 else {}),
+            "T": stats["T"],
+            **({"ce_d": stats["ce_d"]} if "ce_d" in stats else {}),
+            "gn_gate": round(gn_gate, 3),
+            "gn_lora": round(gn_lora, 3),
+            "lr_g": round(f_gate, 4),
+            "lr_l": round(f_lora, 4),
+            "s": round(time.time() - t0, 1),
+            "mem_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if dev == "cuda" else None,
+        }
+        if a.telemetry_every > 0 and (step % a.telemetry_every == 0 or step == a.steps):
+            tel = lm.gate_telemetry(probe_kw, probe_anchor, probe_m0, T=a.t_max, include_logits=(step == a.steps))
+            rec["tel"] = tel
+            if not a.control and step >= 200 and tel.get("entry_rel_shift", 0.0) < 0.05:
+                print(f"[WARN] step {step}: entry_rel_shift={tel['entry_rel_shift']} < 0.05 (loop gates near closed!)",
+                      flush=True)
         log.write(json.dumps(rec) + "\n")
-        if step % 20 == 0:
+        if step % 20 == 0 or "tel" in rec:
             print(json.dumps(rec), flush=True); log.flush()
-        if step % a.eval_every == 0 or step == a.steps:
+        if val and (step % a.eval_every == 0 or step == a.steps):
             curve = depth_curve(lm, tok, val, dev, a.t_max, a.omega)
             print(f"step {step} depth curve:", json.dumps(curve), flush=True)
             log.write(json.dumps({"step": step, "curve": curve}) + "\n"); log.flush()

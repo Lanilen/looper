@@ -68,7 +68,7 @@ def main():
     out = {}
     runs = [(a.loop, "loop")] + ([(a.control, "control")] if a.control else [])
     for path, kind in runs:
-        cfg = LoopConfig(**json.load(open(path.rsplit(".", 1)[0] + ".json")))
+        cfg = LoopConfig.from_dict(json.load(open(path.rsplit(".", 1)[0] + ".json")))
         base = Qwen3_5ForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to("cuda").eval()
         lm = LoopedQwen35(base, cfg).to("cuda")
         lm.load(path)

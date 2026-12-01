@@ -40,7 +40,7 @@ def main():
     buckets = [tuple(int(x) for x in b.split("-")) for b in a.buckets.split(",")]
     results = {}
     for ad in a.adapter:
-        cfg = LoopConfig(**json.load(open(ad.rsplit(".", 1)[0] + ".json")))
+        cfg = LoopConfig.from_dict(json.load(open(ad.rsplit(".", 1)[0] + ".json")))
         base = Qwen3_5ForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to(a.device).eval()
         lm = LoopedQwen35(base, cfg).to(a.device)
         lm.load(ad)

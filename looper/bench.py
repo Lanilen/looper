@@ -81,6 +81,22 @@ def load(source, n=0, levels=(1, 2, 3)):
             for r in _parquet(f"{E}/bbh/tracking_shuffled_objects_{name}_objects/test-00000-of-00001.parquet"):
                 items.append({"source": "bbh", "task": f"track{k}", "level": k, "answer": r["target"],
                               "prompt": r["input"] + "\nAnswer with the option's letter in parentheses, e.g. (A)."})
+    elif source.startswith("rg_chain:"):
+        import reasoning_gym as rg
+        split = source.split(":")[1]
+        per = n or 1000
+        cfg, _ = RG["chain_sum"]
+        for e in rg.create_dataset("chain_sum", size=per, seed=RG_SEED[split], **cfg):
+            expr = e["question"].split(":", 1)[-1].strip()
+            prompt = f"Compute this arithmetic expression. Answer with the number only.\n\n{expr}"
+            items.append({"source": "rg", "task": "chain_sum", "prompt": prompt, "answer": str(e["answer"]),
+                          "level": _rg_level("chain_sum", e["question"])})
+        return items
+    elif source.startswith("v2:"):
+        from looper import tasks as T_
+        split = source.split(":")[1]
+        per = n or 1000
+        return [{**it, "source": "rg"} for it in T_.build_v2(per, T_.SPLITS[split], steps=(3, 8))]
     elif source.startswith("rg:"):
         import reasoning_gym as rg
         split = source.split(":")[1]

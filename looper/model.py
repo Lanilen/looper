@@ -38,11 +38,12 @@ TARGETS = {
 class LoopConfig:
     core_start: int
     core_end: int
-    t_max: int = 5
+    t_max: int = 4
     mixer_rank: int = 128
     entry_rank: int = 128
     lora_rank: int = 16
     lora_alpha: float = 32.0
+    coda_lora_rank: int | None = None
     coda_lora_layers: int = 6
     momentum: bool = False      # a learned per-pass over-relaxation gate (zero init = no momentum)
 
@@ -50,12 +51,34 @@ class LoopConfig:
     def slots(self) -> int:
         return max(1, self.t_max - 1)
 
+    @property
+    def eff_coda_lora_rank(self) -> int:
+        return self.lora_rank if self.coda_lora_rank is None else self.coda_lora_rank
+
     @classmethod
-    def for_model(cls, n_layers: int, interval: int = 4, **kw) -> "LoopConfig":
-        """The 27B's split scaled: core = the middle quarter (whole attention blocks), coda LoRA = half the coda."""
+    def from_dict(cls, d: dict) -> "LoopConfig":
+        valid = {f.name for f in dataclasses.fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in valid})
+
+    @classmethod
+    def for_model(cls, n_layers: int, interval: int = 4, hidden_size: int | None = None,
+                  scale_ranks: bool = False, **kw) -> "LoopConfig":
+        """The 27B's split scaled: core = middle macro-blocks (whole attention blocks),
+        coda LoRA = whole macro-blocks (~half the coda, aligned to `interval`).
+        If `scale_ranks=True` and `hidden_size` is given, scale LoRA/entry/mixer ranks
+        proportionally to hidden_size vs 27B's d=5120 so small models don't get LoRA-hijacked."""
         start = round(n_layers * 24 / 64 / interval) * interval
         end = round(n_layers * 40 / 64 / interval) * interval
-        kw.setdefault("coda_lora_layers", (n_layers - end) // 2)
+        coda_blocks = (n_layers - end) // interval
+        aligned_coda = max(1, coda_blocks // 2) * interval if coda_blocks > 0 else 0
+        kw.setdefault("coda_lora_layers", aligned_coda)
+        if scale_ranks and hidden_size is not None:
+            r_lora = max(4, round(16 * hidden_size / 5120 / 4) * 4)
+            r_mix = max(32, round(128 * hidden_size / 5120 / 32) * 32)
+            kw.setdefault("lora_rank", r_lora)
+            kw.setdefault("lora_alpha", float(2 * kw["lora_rank"]))
+            kw.setdefault("mixer_rank", r_mix)
+            kw.setdefault("entry_rank", r_mix)
         return cls(core_start=start, core_end=end, **kw)
 
 
@@ -163,33 +186,67 @@ class LoopedQwen35(nn.Module):
             p.requires_grad_(False)
         tm = base.model
         d = tm.config.hidden_size
+        interval = getattr(tm.config, "full_attention_interval", 4)
         self.ctx = _Ctx()
         types = tm.config.layer_types
-        assert cfg.core_start < cfg.core_end <= len(tm.layers)
+        n_layers = len(tm.layers)
+        assert 0 < cfg.core_start < cfg.core_end < n_layers, (
+            f"require 0 < core_start < core_end < {n_layers} (got {cfg.core_start}..{cfg.core_end})"
+        )
+        assert cfg.core_start % interval == 0 and cfg.core_end % interval == 0, (
+            f"core_start/core_end must be multiples of full_attention_interval={interval} "
+            f"(got {cfg.core_start}..{cfg.core_end})"
+        )
         self.entry = WorkspaceEntry(d, cfg.entry_rank, cfg.slots)
         self.mixers = nn.ModuleList(Mixer(d, cfg.mixer_rank, cfg.slots) for _ in range(cfg.core_start, cfg.core_end))
         if cfg.momentum:
             # pass p starts from m_{p-1} + w (m_{p-1} - m_{p-2}) (m_{-1} = the anchor), w = base + per-slot rows
             self.mom_base = nn.Parameter(torch.zeros(d))
             self.mom_pass = nn.Parameter(torch.zeros(cfg.slots, d))
-        coda_end = cfg.core_end + cfg.coda_lora_layers
+        coda_end = min(n_layers, cfg.core_end + cfg.coda_lora_layers)
         self.loras = nn.ModuleDict()
-        for il in list(range(cfg.core_start, cfg.core_end)) + list(range(cfg.core_end, coda_end)):
+        core_layers = list(range(cfg.core_start, cfg.core_end)) if cfg.lora_rank > 0 else []
+        coda_layers = list(range(cfg.core_end, coda_end)) if cfg.eff_coda_lora_rank > 0 else []
+        for il in core_layers + coda_layers:
             layer, coda = tm.layers[il], il >= cfg.core_end
+            r = cfg.eff_coda_lora_rank if coda else cfg.lora_rank
             for mod_name, projs in TARGETS.items():
                 mod = getattr(layer, mod_name, None)
                 if mod is None:
                     continue
                 for pn in projs:
-                    lin = LoRALinear(getattr(mod, pn), cfg.lora_rank, cfg.lora_alpha, None if coda else cfg.slots,
+                    lin = LoRALinear(getattr(mod, pn), r, cfg.lora_alpha, None if coda else cfg.slots,
                                      self.ctx, coda)
                     setattr(mod, pn, lin)
                     self.loras[f"{'coda' if coda else 'core'}.{il}.{mod_name}.{pn}".replace(".", "__")] = lin
         self.layer_types = types
+        self._adapter_keys = [k for k, v in self.named_parameters() if v.requires_grad]
+
+    @staticmethod
+    def is_lora_key(key: str) -> bool:
+        return ("lora_" in key) or ("pass_delta" in key) or ("rem_delta" in key)
+
+    @staticmethod
+    def is_no_weight_decay_key(key: str) -> bool:
+        """Norms, gates, pass/rem tables, and momentum scales must never receive AdamW weight decay
+        (matches upstream looped_qwen38.py; notably *_pass / *_rem tables are 2D but are gates, not projections)."""
+        no_wd = (".norm", "norm_", "gamma", "delta_kappa", "dkappa_", "g_state", "g_mix",
+                 "pass_delta", "rem_delta", "mom_")
+        return any(part in key for part in no_wd)
+
+    def set_lora_requires_grad(self, flag: bool):
+        for k, v in self.adapter_state().items():
+            if self.is_lora_key(k):
+                v.requires_grad_(flag)
+
+    @property
+    def has_lora(self) -> bool:
+        return len(self.loras) > 0
 
     # -- the adapter's own parameters (the LoRA modules hold the frozen base too)
     def adapter_state(self):
-        return {k: v for k, v in self.named_parameters() if v.requires_grad}
+        named = dict(self.named_parameters())
+        return {k: named[k] for k in self._adapter_keys}
 
     def save(self, path):
         from safetensors.torch import save_file
@@ -202,6 +259,75 @@ class LoopedQwen35(nn.Module):
         missing = set(self.adapter_state()) - set(sd)
         assert not missing, f"missing {sorted(missing)[:5]}"
         self.load_state_dict(sd, strict=False)
+
+    @torch.no_grad()
+    def gate_telemetry(self, kw=None, anchor=None, m0=None, T=None, include_logits=False):
+        """Weight magnitudes of recurrent gates/LoRA and (when stem outputs are provided) live activation shifts."""
+        e = self.entry
+        g_state_all = torch.cat([e.g_state_base.detach().float().flatten(),
+                                 e.g_state_pass.detach().float().flatten(),
+                                 e.g_state_rem.detach().float().flatten()])
+        g_mix_all = torch.cat([e.g_mix_base.detach().float().flatten(),
+                               e.g_mix_pass.detach().float().flatten(),
+                               e.g_mix_rem.detach().float().flatten()])
+        gammas = torch.cat([torch.cat([m.gamma.detach().float().flatten(),
+                                       m.gamma_pass.detach().float().flatten(),
+                                       m.gamma_rem.detach().float().flatten()]) for m in self.mixers])
+        dks = torch.cat([torch.cat([m.delta_kappa.detach().float().flatten(),
+                                    m.dkappa_pass.detach().float().flatten(),
+                                    m.dkappa_rem.detach().float().flatten()]) for m in self.mixers])
+        out = {
+            "g_state_base_mean": round(e.g_state_base.detach().float().abs().mean().item(), 5),
+            "g_state_base_max": round(e.g_state_base.detach().float().abs().max().item(), 5),
+            "g_state_all_mean": round(g_state_all.abs().mean().item(), 5),
+            "g_mix_mean": round(g_mix_all.abs().mean().item(), 5),
+            "gamma_mean": round(gammas.abs().mean().item(), 5),
+            "dk_mean": round(dks.abs().mean().item(), 5),
+        }
+        if self.has_lora:
+            lbs = [p.detach().float().abs().mean().item() for k, p in self.adapter_state().items() if k.endswith(".lora_b")]
+            out["lora_b_mean"] = round(sum(lbs) / max(1, len(lbs)), 5)
+        if kw is not None and anchor is not None and m0 is not None:
+            T_eval = T or self.cfg.t_max
+            was_train = self.training
+            self.eval()
+            try:
+                pi0, ri0 = 0, min(max(T_eval - 2, 0), self.cfg.slots - 1)
+                x1 = self.entry(m0, anchor, pi0, ri0)
+                a_norm = anchor.float().norm(dim=-1).clamp_min(1e-6)
+                out["entry_rel_shift"] = round(((x1.float() - anchor.float()).norm(dim=-1) / a_norm).mean().item(), 5)
+                ms = self.passes(kw, anchor, m0, T_eval)
+                m0_norm = m0.float().norm(dim=-1).clamp_min(1e-6)
+                out["pass1_rel_shift"] = round(((ms[1].float() - m0.float()).norm(dim=-1) / m0_norm).mean().item(), 5)
+                out["passT_rel_shift"] = round(((ms[-1].float() - m0.float()).norm(dim=-1) / m0_norm).mean().item(), 5)
+                if T_eval >= 3:
+                    out["step_norms"] = [
+                        round(((ms[p].float() - ms[p - 1].float()).norm(dim=-1) /
+                               ms[p].float().norm(dim=-1).clamp_min(1e-6)).mean().item(), 5)
+                        for p in range(1, T_eval)
+                    ]
+                if self.has_lora:
+                    m1L = self.core_with_lora(kw, anchor)
+                    m1L_norm = m1L.float().norm(dim=-1).clamp_min(1e-6)
+                    out["non_lora_rel_shift"] = round(((ms[1].float() - m1L.float()).norm(dim=-1) / m1L_norm).mean().item(), 5)
+                if include_logits:
+                    n0, _ = self.coda(kw, m0, lora=False)
+                    nT, _ = self.coda(kw, ms[-1], lora=True)
+                    lg0 = self.base.lm_head(n0[:, -1:]).float()
+                    lgT = self.base.lm_head(nT[:, -1:]).float()
+                    dT = (lgT - lg0).abs().mean().item()
+                    out["logit_diff_T"] = round(dT, 4)
+                    if self.has_lora:
+                        n1L, _ = self.coda(kw, m1L, lora=True)
+                        lg1L = self.base.lm_head(n1L[:, -1:]).float()
+                        d1L = (lg1L - lg0).abs().mean().item()
+                        out["logit_diff_1L"] = round(d1L, 4)
+                        out["lora_logit_share"] = round(d1L / max(dT, 1e-6), 4)
+                        out["logit_diff_T_vs_1L"] = round((lgT - lg1L).abs().mean().item(), 4)
+            finally:
+                if was_train:
+                    self.train()
+        return out
 
     # -- forward pieces
     def prepare(self, input_ids):
