@@ -289,3 +289,19 @@ Checks on CPU, no GPU:
 - Fix (proposed): v2 tasks without shortcuts (path: the target reachable, no direct edge, length >= 3, answers
   balanced; trace: the printed variable always changed; per-task chance and the heuristic ceilings reported beside
   every table), then the loop-vs-control direct smoke again on them.
+
+## 12-02: trusted benchmarks (the user: "let's download and run those")
+- Data (p_dl_bench 01a2315a, perseus, copied to Kallista /mnt/md0/evals): openai/gsm8k main (740312ad), MATH-500
+  (6e4ed1a2), EleutherAI/hendrycks_math train (21a56338), lukaemon/bbh tracking_shuffled_objects (982bb89f);
+  reasoning-gym 0.1.25 + math-verify 0.9.0 in ~/venvs/loop on both. (The Kallista submission sat behind its two
+  Ti-held Windmill slots: a lesson for small jobs, perseus has 4 slots.)
+- looper.bench (5f3088b + seeds fix): sources gsm8k:train/test, math:train (L1-3, 3,502), math500 (L1-3, 238),
+  bbh_track (750), rg:train/val/test (chain_sum, string_manipulation, family_relationships; shortcut floors 2/29/29%).
+  Checkers: GSM8K numeric on the last \boxed (else last number), MATH math-verify, BBH last (X), RG exact. Every gold
+  answer checks right, no junk does. CAUGHT: Reasoning Gym seeds item k from seed + k, so test seeds 101/202/303 put
+  every test item inside train; splits now 10M seeds apart (0 of 900 overlap). GSM8K test/train: 0 overlap.
+- Jobs: k_rg_direct 01a2315d-d9bb (Ti, queued behind k_loop08t3 / t3s): loop vs control, 1,500 steps on 6,000 RG
+  items, teacher-forced eval on 900 RG test + 750 BBH. p_think_bench 01a2315d-db37 (perseus R9700): traces on 1,500
+  GSM8K + 1,500 MATH train problems, loop + control 400 steps, generated table on 300 GSM8K test + 238 MATH-500 at T1,
+  T2, T3, T5, T1L, then the finished-in-every-run subset. p_loop08a (anytime on the old puzzles) cancelled after its
+  training (in its table stage) to free the card: rerun the anytime arm on the new data later.
