@@ -26,6 +26,11 @@ if [ -d /sys/class/kfd/kfd/topology/nodes ] && ! command -v nvidia-smi >/dev/nul
   export ROCR_VISIBLE_DEVICES=$(IFS=,; echo "${ids[*]}")
   export LD_PRELOAD=$HOME/.local/lib/librocm-hide-gpus.so
   [ -f "$LD_PRELOAD" ] || die "no $LD_PRELOAD (make install in ~/src/rocm-hide-gpus)"
+  # ROCm (torch 2.15.0+rocm7.14, R9700), 12-01 tests/rocm_diag.py: expandable segments give a NaN gradient and then a
+  # GPU memory fault at address 0 within two training steps; off, every kernel trains cleanly. The shift-sum conv
+  # matches MIOpen's and is a little faster (looper.compat).
+  export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:False}
+  export LOOPER_SHIFT_CONV=${LOOPER_SHIFT_CONV:-1}
 fi
 export PYTHONPATH=$here PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
