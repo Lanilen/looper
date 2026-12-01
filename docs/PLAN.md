@@ -72,6 +72,14 @@ without MTP. The win has to come from fewer thinking tokens and an early exit ke
 - Knob: more passes, a larger nudge, or a perturbed workspace re-entry (change the computation, not just sampling).
 - Data: the baselines' cap hits (flagged by repetition in their tails), replayed under each nudge with a trained adapter.
 
+## To rerun on the trusted benchmarks (the user 12-02: "don't lose track of the anytime and 6-7 pass")
+Both ran only on the shortcut-ridden puzzles (p_loop08a, cancelled in its table stage), so neither has a usable result:
+1. The anytime arm: `--anytime` (CE+KL at every depth, monotone margin 2%, lam_mono 0.8) on p_think_bench's GSM8K +
+   MATH traces, t_max 5, against that job's plain loop and no-loop control on the same 538 items.
+2. Past 5 passes: the t_max-5 adapters' tables at T6, T7 (`evalgen --depths 1,...,7`, the last slot reused) and a
+   t_max-7 anytime adapter at T1..T7; read the gain per pass (Vnswz's curve says ~0.007 NLL after 6).
+Do them after p_nudge_bench; the anytime adapter then also gets the nudge/exit variants (exits need every pass valid).
+
 ## Queued: more per-loop adaptability (the user 12-01, after the 0.8B answers the current questions)
 "A per-loop low-rank offset, or a loop-conditioned scale/bias (FiLM or AdaLN-style)?" What the adapter already has,
 per pass (slot) and per passes-remaining: a per-channel scale on each core layer's input (Mixer dk: x + dk*x), a gate on
