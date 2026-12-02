@@ -1,12 +1,31 @@
 # Looped Qwen3.5: results so far
 
-> **2026-12-02: on hold.** The user found several implementation defects on review; every number below is suspect until they are fixed and the runs repeated.
-
+> **2026-12-02 update:** The pre-review 0.8B tables below are historical only (invalidated by the implementation defects documented in [REVIEW.md](../REVIEW.md)). All defects are now fixed (`f2186a3`..`4e2b088`) and verified on `perseus`; clean post-fix 0.8B mechanical verification results appear first below, and the project is moving to `Qwen3.5-9B`.
 
 Current conclusions first; the tables below them; the full dated record in [LOG.md](LOG.md), the design in
-[PLAN.md](PLAN.md) and [PORT.md](PORT.md). Updated 2026-12-01.
+[PLAN.md](PLAN.md) and [PORT.md](PORT.md). Updated 2026-12-02.
 
-## Where it stands
+## Post-review 0.8B mechanical verification (2026-12-02, `perseus` R9700)
+Fixes landed (`f2186a3`, `4e2b088`): supervised KL masked strictly to tail ≤256 **answer** tokens (`0.5 * lam_kl`) + 25% general retention stream (`lam_kl`); name-based no-weight-decay for all norms/gates/2D pass-rem tables; separate gradient clipping for gates vs LoRA vs halting head; `LoopCD` and early-exit prefill guard + `in_think` gating; aligned macro-block `coda_lora_layers` (`4` on 9B); `--scale-ranks` (`r=4, m=32` on 0.8B); detached `prev` in `--anytime` monotone hinge; `--no-rem` pass invariance; learned `HaltingHead` (`--halt-head`).
+
+Evaluated on shortcut-free, bare-answer direct tasks (`v2:test` = `pointer` + `machine_v2` + `rg_chain:test`, `n=600` held-out; stock 0.8B natively outputs bare integers on `v2`):
+
+| Run (1,500 steps, `t_max=4`, `batch=16×1`) | `lora_logit_share` | `entry_rel_shift` | `step_norms` (`p=2,3,4`) | Best Acc (`all`) | Best CE | `chain_sum` (2% floor) |
+|---|---:|---:|---|---:|---:|---:|
+| Stock `T1` | — | 0.0% | — | 4.8% | 1.702 | 1.5% |
+| Converged `control` (`T1L`, `lora_lr=1e-4`) | 100.1% | 0.0% | `[0.228, 0.013, 0.013]` | 20.7% (`T1L`) | 0.904 | 38.0% |
+| `full_loop` (`lr=3e-4`, `lora_lr=3e-5`) | **19.2%** | 5.7% | `[0.234, 0.128, 0.187]` | **23.5%** (`T2/T3`) | 0.898 (`T3`) | **46.5%** (`T3`, +8.5 pp) |
+| `anytime_loop` (fixed `prev.detach()`) | **17.7%** | 9.0% | **`[0.330, 0.083, 0.055]`** | **23.7%** (`T2`) | **0.888** (`T3`) | **45.0%** (`T2/T3`, +7.0 pp) |
+| `ee_loop` (`--anytime --no-rem --halt-head`) | **14.7%** | **9.4%** | **`[0.349, 0.073, 0.060]`** | **23.0%** (`T3`) | 0.900 (`T3`) | **43.5%** (`T3`, +5.5 pp) |
+
+Key mechanical takeaways:
+- **LoRA hijack broken:** `lora_logit_share` dropped from `95.3%` (pre-fix) to `14.7–19.2%` (`0%` in the 600-step `pure_loop` zero-LoRA check, which jumped `4.8% → 16.0%` solely via `WorkspaceEntry + Mixer`). Both looped arms beat the converged 1-pass `control` (`+2.3` to `+3.0 pp` overall, `+5.5` to `+8.5 pp` on `chain_sum`, up to `+17 pp` on hard 7–10 term sums).
+- **`--anytime` + `--no-rem` enables exact early exit:** Without `--anytime`, `full_loop` collapsed to `12.2–12.8%` on intermediate passes under a fixed `rem_as=4` trajectory. With `--anytime --no-rem`, fixed-`T` (`evaldirect`) and single-trajectory (`evalescape`) accuracies match to 4 decimal places (`T2 22.2%`, `T3 23.0%`, `T4 21.8%`) with clean contractive step norms (`0.349 → 0.073 → 0.060`).
+- **Learned `HaltingHead` unlocks `T=2` exits & adaptive difficulty scaling:** `p=2` oracle-settling **AUROC = `0.8154`**; at `thr=0.40` it beats both fixed `T2` and `T4` in **`2.04` mean passes** (median `2.0`, `576` exit at `T2`); at `thr=0.50` `chain_sum` exit depth scales monotonically with problem length (`4` terms `2.17` → `6` terms `2.35` → `8` terms `2.74` → `10` terms `3.03`) with zero difficulty supervision.
+
+---
+
+## Historical pre-review 0.8B conclusions (superseded — kept for record)
 - **On a shortcut-free task the loop still only ties the control (12-02).** Reasoning Gym chain_sum (2% floor):
   loop 45% at 2 passes, control 47%; overall 41.3 vs 42.5%. Thinking on GSM8K/MATH and the nudges are running.
 - **The 0.8B comparisons on our own puzzles couldn't tell (12-02).** Both arms' big jump over stock is mostly shortcuts: on the
