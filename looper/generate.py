@@ -14,7 +14,7 @@ from looper.model import loopcd
 
 
 def _prompt_ids(tok, item, thinking):
-    msgs = [{"role": "user", "content": item["prompt"]}]
+    msgs = item.get("messages") or [{"role": "user", "content": item["prompt"]}]
     p = tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=thinking, tokenize=True)
     return list(p["input_ids"] if hasattr(p, "keys") else p)
 
