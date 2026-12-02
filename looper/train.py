@@ -133,24 +133,32 @@ CHUNK = 512   # positions a chunk: logits over the 248k vocabulary are ~0.5 GB a
 
 
 def chunked_supervised_losses(lm, h_ans, tg_ans, kl_in_ans, t_v, t_i,
-                              stop_token_id=None, t_stop_lp=None, lam_stop=0.0):
+                              stop_token_id=None, t_stop_lp=None, lam_stop=0.0,
+                              return_tok_stats=False):
     """Compute CE on all answer positions `h_ans` and KL only where `kl_in_ans` is True,
-    running lm_head once per chunk (checkpointed so full-vocab logits are never all alive at once)."""
+    running lm_head once per chunk (checkpointed so full-vocab logits are never all alive at once).
+    If `return_tok_stats=True`, also returns detached per-token `(ce_tok, pred_tok)` for HaltingHead supervision."""
     n_ce = max(1, len(h_ans))
     n_kl = int(kl_in_ans.sum().item()) if (kl_in_ans is not None and t_v is not None) else 0
 
     def part_ce_only(hc, tc):
         lg = lm.base.lm_head(hc).float()
-        return F.cross_entropy(lg, tc, reduction="sum")
+        ce_vec = F.cross_entropy(lg, tc, reduction="none")
+        if return_tok_stats:
+            return ce_vec.sum(), ce_vec.detach(), lg.detach().argmax(-1)
+        return ce_vec.sum()
 
     def part_ce_kl(hc, tc, km, vc, ic, slp):
         lg = lm.base.lm_head(hc).float()
-        ce_sum = F.cross_entropy(lg, tc, reduction="sum")
+        ce_vec = F.cross_entropy(lg, tc, reduction="none")
         kl_sum = kl_topk(vc, ic, lg[km], stop_token_id=stop_token_id, t_stop_lp=slp, lam_stop=lam_stop).sum()
-        return ce_sum, kl_sum
+        if return_tok_stats:
+            return ce_vec.sum(), kl_sum, ce_vec.detach(), lg.detach().argmax(-1)
+        return ce_vec.sum(), kl_sum
 
     ce_tot = torch.zeros((), device=h_ans.device, dtype=torch.float32)
     kl_tot = torch.zeros((), device=h_ans.device, dtype=torch.float32)
+    ce_vecs, pred_vecs = [], []
     kl_off = 0
     for i in range(0, len(h_ans), CHUNK):
         hc = h_ans[i:i + CHUNK]
@@ -165,13 +173,27 @@ def chunked_supervised_losses(lm, h_ans, tg_ans, kl_in_ans, t_v, t_i,
             ic = t_i[kl_off:kl_off + k_cnt]
             slp = t_stop_lp[kl_off:kl_off + k_cnt] if t_stop_lp is not None else None
             kl_off += k_cnt
-            c, k = checkpoint(part_ce_kl, hc, tc, km, vc, ic, slp, use_reentrant=False)
+            res = checkpoint(part_ce_kl, hc, tc, km, vc, ic, slp, use_reentrant=False)
+            if return_tok_stats:
+                c, k, cv, pv = res
+                ce_vecs.append(cv); pred_vecs.append(pv)
+            else:
+                c, k = res
             ce_tot = ce_tot + c
             kl_tot = kl_tot + k
         else:
-            c = checkpoint(part_ce_only, hc, tc, use_reentrant=False)
+            res = checkpoint(part_ce_only, hc, tc, use_reentrant=False)
+            if return_tok_stats:
+                c, cv, pv = res
+                ce_vecs.append(cv); pred_vecs.append(pv)
+            else:
+                c = res
             ce_tot = ce_tot + c
-    return ce_tot / n_ce, (kl_tot / n_kl if n_kl > 0 else kl_tot)
+    ce_m = ce_tot / n_ce
+    kl_m = kl_tot / n_kl if n_kl > 0 else kl_tot
+    if return_tok_stats:
+        return ce_m, kl_m, torch.cat(ce_vecs), torch.cat(pred_vecs)
+    return ce_m, kl_m
 
 
 def chunked_kl_only(lm, h_kl, t_v, t_i):
@@ -311,6 +333,11 @@ def main():
     ap.add_argument("--no-lora", action="store_true", help="Pure-Loop ablation: disable core and coda LoRA (lora_rank=0)")
     ap.add_argument("--freeze-lora-steps", type=int, default=0, help="Staged-Loop: freeze LoRA for first N steps so gates open first")
     ap.add_argument("--no-separate-clip", action="store_true", help="disable separate grad clipping for gates vs LoRA")
+    ap.add_argument("--no-rem", action="store_true", help="disable remaining-passes (rem_*) conditioning so each pass p is invariant to T (for early exit)")
+    ap.add_argument("--halt-head", action="store_true", help="add learned per-token early-exit HaltingHead (trained under --anytime)")
+    ap.add_argument("--halt-hidden", type=int, default=64, help="hidden width of HaltingHead bottleneck")
+    ap.add_argument("--lam-halt", type=float, default=0.5, help="BCE loss weight for HaltingHead")
+    ap.add_argument("--halt-eps", type=float, default=0.05, help="CE tolerance (nats) for oracle 'settled at pass p' halting label")
     # Training modes
     ap.add_argument("--anytime", action="store_true", help="CE + KL at every depth 2..T and a monotone hinge margin (detached prev)")
     ap.add_argument("--lam-mono", type=float, default=0.8)
@@ -325,6 +352,8 @@ def main():
 
     if a.control and a.no_lora:
         raise SystemExit("--control requires LoRA; cannot combine with --no-lora")
+    if a.halt_head and not a.anytime:
+        raise SystemExit("--halt-head requires --anytime (needs per-pass targets to supervise halting)")
 
     from transformers import AutoTokenizer, Qwen3_5ForCausalLM
     torch.manual_seed(a.seed)
@@ -333,7 +362,10 @@ def main():
     dev = a.device
     tok = AutoTokenizer.from_pretrained(a.model)
     base = Qwen3_5ForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to(dev)
-    cfg_kw = {"t_max": a.t_max, "momentum": a.momentum}
+    cfg_kw = {
+        "t_max": a.t_max, "momentum": a.momentum,
+        "use_rem": not a.no_rem, "halt_head": a.halt_head, "halt_hidden": a.halt_hidden,
+    }
     if a.coda_lora_layers is not None:
         cfg_kw["coda_lora_layers"] = a.coda_lora_layers
     if a.lora_rank is not None:
@@ -371,10 +403,12 @@ def main():
     weights = [float(x) for x in a.depth_weights.split(",")] if a.depth_weights else None
 
     params = lm.adapter_state()
-    gate_wd, gate_nowd, lora_wd, lora_nowd = [], [], [], []
+    gate_wd, gate_nowd, lora_wd, lora_nowd, halt_wd, halt_nowd = [], [], [], [], [], []
     for k, p in params.items():
         no_wd = LoopedQwen35.is_no_weight_decay_key(k)
-        if LoopedQwen35.is_lora_key(k):
+        if k.startswith("halt."):
+            (halt_nowd if no_wd else halt_wd).append(p)
+        elif LoopedQwen35.is_lora_key(k):
             (lora_nowd if no_wd else lora_wd).append(p)
         else:
             (gate_nowd if no_wd else gate_wd).append(p)
@@ -387,10 +421,15 @@ def main():
         groups.append({"name": "lora_wd", "kind": "lora", "params": lora_wd, "lr": a.lora_lr, "weight_decay": 0.01})
     if lora_nowd:
         groups.append({"name": "lora_nowd", "kind": "lora", "params": lora_nowd, "lr": a.lora_lr, "weight_decay": 0.0})
+    if halt_wd:
+        groups.append({"name": "halt_wd", "kind": "halt", "params": halt_wd, "lr": a.lr, "weight_decay": 0.01})
+    if halt_nowd:
+        groups.append({"name": "halt_nowd", "kind": "halt", "params": halt_nowd, "lr": a.lr, "weight_decay": 0.0})
     opt = torch.optim.AdamW(groups)
     base_lrs = [g["lr"] for g in opt.param_groups]
     gate_params = gate_wd + gate_nowd
     lora_params = lora_wd + lora_nowd
+    halt_params = halt_wd + halt_nowd
 
     if a.freeze_lora_steps > 0 and lm.has_lora and not a.control:
         lm.set_lora_requires_grad(False)
@@ -441,9 +480,10 @@ def main():
         for g, blr in zip(opt.param_groups, base_lrs):
             g["lr"] = blr * (f_lora if g["kind"] == "lora" else f_gate)
 
-        stats = {"ce": 0.0, "kl": 0.0, "ret_kl": 0.0, "T": [], "n_ret": 0}
+        stats = {"ce": 0.0, "kl": 0.0, "ret_kl": 0.0, "halt": 0.0, "T": [], "n_ret": 0}
         sup_weight_sum = 0.0
         ret_weight_sum = 0.0
+        halt_weight_sum = 0.0
         for _ in range(a.accum):
             T = 1 if a.control else sample_depth(rng, a.t_max, weights)
             stats["T"].append(T)
@@ -526,17 +566,37 @@ def main():
                 elif a.anytime:
                     ms = lm.passes(kw, anchor, m0, T, ckpt=True)
                     loss, prev, ces = 0.0, ce0, []
+                    need_halt = (lm.halt is not None and T >= 3 and a.lam_halt > 0.0)
+                    tok_ces, tok_preds = [], []
                     for p_ in range(1, T):
                         s_norm, _ = lm.coda(kw, ms[p_], lora=True, ckpt=True)
-                        ce_p, kl_p = chunked_supervised_losses(
+                        res = chunked_supervised_losses(
                             lm, s_norm[ce_mask], tg_ans, kl_in_ans if need_kl else None, t_v, t_i,
                             stop_token_id=stop_token_id, t_stop_lp=t_stop_lp, lam_stop=a.lam_stop,
+                            return_tok_stats=need_halt,
                         )
+                        if need_halt:
+                            ce_p, kl_p, cv, pv = res
+                            tok_ces.append(cv); tok_preds.append(pv)
+                        else:
+                            ce_p, kl_p = res
                         loss = loss + (ce_p + sup_kl_w * kl_p) / (T - 1)
                         # Detach `prev` so hinge improves pass p_ instead of pushing earlier pass p_-1 upward!
                         loss = loss + a.lam_mono * F.relu(ce_p - (1.0 - a.mono_rel) * prev.detach())
                         prev = ce_p.detach()
                         ces.append(round(ce_p.item(), 4))
+                    if need_halt:
+                        # Detached self-supervised halting head: predict whether pass p_ already settled to final pass
+                        ce_fin, pr_fin = tok_ces[-1], tok_preds[-1]
+                        h_loss = torch.zeros((), device=dev, dtype=torch.float32)
+                        for p_ in range(1, T - 1):
+                            y_exit = ((tok_preds[p_ - 1] == pr_fin) & (tok_ces[p_ - 1] <= ce_fin + a.halt_eps)).float()
+                            pi = min(p_ - 1, cfg.slots - 1)
+                            h_lg = lm.halt(ms[p_].detach(), ms[p_ - 1].detach(), pi)[ce_mask]
+                            h_loss = h_loss + F.binary_cross_entropy_with_logits(h_lg, y_exit) / (T - 2)
+                        loss = loss + a.lam_halt * h_loss
+                        stats["halt"] += h_loss.item() * share
+                        halt_weight_sum += share
                     stats.setdefault("ce_d", []).append([round(ce0.item(), 4)] + ces)
                     ce, kl = ce_p, kl_p
                     del ms
@@ -558,12 +618,14 @@ def main():
         if a.no_separate_clip:
             active = [p for p in params.values() if p.requires_grad and p.grad is not None]
             gn = torch.nn.utils.clip_grad_norm_(active, 1.0).item() if active else 0.0
-            gn_gate, gn_lora = gn, 0.0
+            gn_gate, gn_lora, gn_halt = gn, 0.0, 0.0
         else:
             active_g = [p for p in gate_params if p.requires_grad and p.grad is not None]
             active_l = [p for p in lora_params if p.requires_grad and p.grad is not None]
+            active_h = [p for p in halt_params if p.requires_grad and p.grad is not None]
             gn_gate = torch.nn.utils.clip_grad_norm_(active_g, 1.0).item() if active_g else 0.0
             gn_lora = torch.nn.utils.clip_grad_norm_(active_l, 1.0).item() if active_l else 0.0
+            gn_halt = torch.nn.utils.clip_grad_norm_(active_h, 1.0).item() if active_h else 0.0
             gn = math.hypot(gn_gate, gn_lora)
 
         opt.step()
@@ -573,10 +635,12 @@ def main():
             "ce": round(stats["ce"] / sup_weight_sum, 4) if sup_weight_sum > 0 else None,
             "kl": round(stats["kl"] / sup_weight_sum, 5) if sup_weight_sum > 0 else None,
             **({"ret_kl": round(stats["ret_kl"] / ret_weight_sum, 5)} if ret_weight_sum > 0 else {}),
+            **({"halt": round(stats["halt"] / halt_weight_sum, 4)} if halt_weight_sum > 0 else {}),
             "T": stats["T"],
             **({"ce_d": stats["ce_d"]} if "ce_d" in stats else {}),
             "gn_gate": round(gn_gate, 3),
             "gn_lora": round(gn_lora, 3),
+            **({"gn_halt": round(gn_halt, 3)} if halt_params else {}),
             "lr_g": round(f_gate, 4),
             "lr_l": round(f_lora, 4),
             "s": round(time.time() - t0, 1),

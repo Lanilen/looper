@@ -46,6 +46,9 @@ class LoopConfig:
     coda_lora_rank: int | None = None
     coda_lora_layers: int = 6
     momentum: bool = False      # a learned per-pass over-relaxation gate (zero init = no momentum)
+    use_rem: bool = True        # remaining-passes conditioning; False for early-exit models (pass p invariant to T)
+    halt_head: bool = False     # learned per-token early-exit halting head on pass p >= 1
+    halt_hidden: int = 64       # bottleneck width for HaltingHead
 
     @property
     def slots(self) -> int:
@@ -100,16 +103,18 @@ def _rmsnorm(x, w, eps=1e-5):
 
 
 class LoRALinear(nn.Module):
-    def __init__(self, base: nn.Linear, rank: int, alpha: float, slots: int | None, ctx: _Ctx, coda: bool):
+    def __init__(self, base: nn.Linear, rank: int, alpha: float, slots: int | None, ctx: _Ctx, coda: bool,
+                 use_rem: bool = True):
         super().__init__()
         self.base = base
-        self.ctx, self.coda = ctx, coda
+        self.ctx, self.coda, self.use_rem = ctx, coda, use_rem
         self.scale = alpha / rank
         self.lora_a = nn.Parameter(torch.randn(rank, base.in_features) / math.sqrt(base.in_features))
         self.lora_b = nn.Parameter(torch.zeros(base.out_features, rank))
         if slots:
             self.pass_delta = nn.Parameter(torch.zeros(slots, rank))
-            self.rem_delta = nn.Parameter(torch.zeros(slots, rank))
+            if use_rem:
+                self.rem_delta = nn.Parameter(torch.zeros(slots, rank))
 
     def forward(self, x):
         y = self.base(x)
@@ -121,13 +126,17 @@ class LoRALinear(nn.Module):
         else:
             if c.pi is None:
                 return y
-            r = F.linear(x.float(), self.lora_a) * (1 + self.pass_delta[c.pi] + self.rem_delta[c.ri])
+            gate = 1.0 + self.pass_delta[c.pi]
+            if self.use_rem:
+                gate = gate + self.rem_delta[c.ri]
+            r = F.linear(x.float(), self.lora_a) * gate
         return y + (self.scale * F.linear(r, self.lora_b)).to(y.dtype)
 
 
 class WorkspaceEntry(nn.Module):
-    def __init__(self, d: int, rank: int, slots: int):
+    def __init__(self, d: int, rank: int, slots: int, use_rem: bool = True):
         super().__init__()
+        self.use_rem = use_rem
         self.norm_s = nn.Parameter(torch.ones(d))
         self.norm_a = nn.Parameter(torch.ones(d))
         self.entry_a = nn.Parameter(torch.randn(rank, 2 * d) / math.sqrt(2 * d))
@@ -135,9 +144,10 @@ class WorkspaceEntry(nn.Module):
         self.g_state_base = nn.Parameter(torch.zeros(d))
         self.g_mix_base = nn.Parameter(torch.zeros(d))
         self.g_state_pass = nn.Parameter(torch.zeros(slots, d))
-        self.g_state_rem = nn.Parameter(torch.zeros(slots, d))
         self.g_mix_pass = nn.Parameter(torch.zeros(slots, d))
-        self.g_mix_rem = nn.Parameter(torch.zeros(slots, d))
+        if use_rem:
+            self.g_state_rem = nn.Parameter(torch.zeros(slots, d))
+            self.g_mix_rem = nn.Parameter(torch.zeros(slots, d))
 
     def forward(self, m_prev, anchor, pi, ri):
         ns = _rmsnorm(m_prev, self.norm_s)
@@ -145,30 +155,61 @@ class WorkspaceEntry(nn.Module):
         a = anchor.float()
         s_hat = ns * _rms(a) / _rms(ns)
         delta = F.linear(F.linear(torch.cat([ns, na], -1), self.entry_a), self.entry_b)
-        gs = self.g_state_base + self.g_state_pass[pi] + self.g_state_rem[ri]
-        gm = self.g_mix_base + self.g_mix_pass[pi] + self.g_mix_rem[ri]
+        gs = self.g_state_base + self.g_state_pass[pi]
+        gm = self.g_mix_base + self.g_mix_pass[pi]
+        if self.use_rem:
+            gs = gs + self.g_state_rem[ri]
+            gm = gm + self.g_mix_rem[ri]
         return (a + torch.tanh(gs) * (s_hat - a) + gm * delta).to(anchor.dtype)
 
 
 class Mixer(nn.Module):
-    def __init__(self, d: int, rank: int, slots: int):
+    def __init__(self, d: int, rank: int, slots: int, use_rem: bool = True):
         super().__init__()
+        self.use_rem = use_rem
         self.norm = nn.Parameter(torch.ones(d))
         self.mix_a = nn.Parameter(torch.randn(rank, d) / math.sqrt(d))
         self.mix_b = nn.Parameter(torch.randn(d, rank) * 1e-3)
         self.gamma = nn.Parameter(torch.zeros(d))
         self.delta_kappa = nn.Parameter(torch.zeros(d))
         self.gamma_pass = nn.Parameter(torch.zeros(slots, d))
-        self.gamma_rem = nn.Parameter(torch.zeros(slots, d))
         self.dkappa_pass = nn.Parameter(torch.zeros(slots, d))
-        self.dkappa_rem = nn.Parameter(torch.zeros(slots, d))
+        if use_rem:
+            self.gamma_rem = nn.Parameter(torch.zeros(slots, d))
+            self.dkappa_rem = nn.Parameter(torch.zeros(slots, d))
 
     def forward(self, x, m_prev, pi, ri):
         dlt = F.linear(F.linear(_rmsnorm(m_prev, self.norm), self.mix_a), self.mix_b)
-        g = self.gamma + self.gamma_pass[pi] + self.gamma_rem[ri]
-        dk = self.delta_kappa + self.dkappa_pass[pi] + self.dkappa_rem[ri]
+        g = self.gamma + self.gamma_pass[pi]
+        dk = self.delta_kappa + self.dkappa_pass[pi]
+        if self.use_rem:
+            g = g + self.gamma_rem[ri]
+            dk = dk + self.dkappa_rem[ri]
         xf = x.float()
         return (xf + dk * xf + g * dlt).to(x.dtype)
+
+
+class HaltingHead(nn.Module):
+    """Tiny learned per-token early-exit head evaluated on pass p >= 1 (zero overhead at T=1).
+    Reads RMSNorm(m_p), RMSNorm(m_p - m_{p-1}), scalar log(step_norm), plus per-pass bias -> exit logit.
+    sigmoid(logit) estimates P(token has already settled to final pass, safe to exit at pass p)."""
+    def __init__(self, d: int, hidden: int, slots: int):
+        super().__init__()
+        self.norm_m = nn.Parameter(torch.ones(d))
+        self.norm_d = nn.Parameter(torch.ones(d))
+        self.fc1 = nn.Linear(2 * d + 1, hidden, bias=True)
+        self.fc2 = nn.Linear(hidden, 1, bias=True)
+        self.pass_bias = nn.Parameter(torch.zeros(slots))
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
+
+    def forward(self, m_p, m_prev, pi):
+        mp = m_p.float()
+        dm = mp - m_prev.float()
+        sn = dm.norm(dim=-1, keepdim=True) / mp.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        feat = torch.cat([_rmsnorm(mp, self.norm_m), _rmsnorm(dm, self.norm_d), torch.log(sn + 1e-4)], dim=-1)
+        h = F.silu(self.fc1(feat))
+        return self.fc2(h).squeeze(-1) + self.pass_bias[pi]
 
 
 def loopcd(m_last, m_ref, omega):
@@ -197,8 +238,11 @@ class LoopedQwen35(nn.Module):
             f"core_start/core_end must be multiples of full_attention_interval={interval} "
             f"(got {cfg.core_start}..{cfg.core_end})"
         )
-        self.entry = WorkspaceEntry(d, cfg.entry_rank, cfg.slots)
-        self.mixers = nn.ModuleList(Mixer(d, cfg.mixer_rank, cfg.slots) for _ in range(cfg.core_start, cfg.core_end))
+        self.entry = WorkspaceEntry(d, cfg.entry_rank, cfg.slots, use_rem=cfg.use_rem)
+        self.mixers = nn.ModuleList(
+            Mixer(d, cfg.mixer_rank, cfg.slots, use_rem=cfg.use_rem) for _ in range(cfg.core_start, cfg.core_end)
+        )
+        self.halt = HaltingHead(d, cfg.halt_hidden, cfg.slots) if cfg.halt_head else None
         if cfg.momentum:
             # pass p starts from m_{p-1} + w (m_{p-1} - m_{p-2}) (m_{-1} = the anchor), w = base + per-slot rows
             self.mom_base = nn.Parameter(torch.zeros(d))
@@ -216,7 +260,7 @@ class LoopedQwen35(nn.Module):
                     continue
                 for pn in projs:
                     lin = LoRALinear(getattr(mod, pn), r, cfg.lora_alpha, None if coda else cfg.slots,
-                                     self.ctx, coda)
+                                     self.ctx, coda, use_rem=cfg.use_rem)
                     setattr(mod, pn, lin)
                     self.loras[f"{'coda' if coda else 'core'}.{il}.{mod_name}.{pn}".replace(".", "__")] = lin
         self.layer_types = types
@@ -228,9 +272,9 @@ class LoopedQwen35(nn.Module):
 
     @staticmethod
     def is_no_weight_decay_key(key: str) -> bool:
-        """Norms, gates, pass/rem tables, and momentum scales must never receive AdamW weight decay
+        """Norms, biases, gates, pass/rem tables, and momentum scales must never receive AdamW weight decay
         (matches upstream looped_qwen38.py; notably *_pass / *_rem tables are 2D but are gates, not projections)."""
-        no_wd = (".norm", "norm_", "gamma", "delta_kappa", "dkappa_", "g_state", "g_mix",
+        no_wd = (".norm", "norm_", ".bias", "pass_bias", "gamma", "delta_kappa", "dkappa_", "g_state", "g_mix",
                  "pass_delta", "rem_delta", "mom_")
         return any(part in key for part in no_wd)
 
@@ -264,18 +308,19 @@ class LoopedQwen35(nn.Module):
     def gate_telemetry(self, kw=None, anchor=None, m0=None, T=None, include_logits=False):
         """Weight magnitudes of recurrent gates/LoRA and (when stem outputs are provided) live activation shifts."""
         e = self.entry
-        g_state_all = torch.cat([e.g_state_base.detach().float().flatten(),
-                                 e.g_state_pass.detach().float().flatten(),
-                                 e.g_state_rem.detach().float().flatten()])
-        g_mix_all = torch.cat([e.g_mix_base.detach().float().flatten(),
-                               e.g_mix_pass.detach().float().flatten(),
-                               e.g_mix_rem.detach().float().flatten()])
-        gammas = torch.cat([torch.cat([m.gamma.detach().float().flatten(),
-                                       m.gamma_pass.detach().float().flatten(),
-                                       m.gamma_rem.detach().float().flatten()]) for m in self.mixers])
-        dks = torch.cat([torch.cat([m.delta_kappa.detach().float().flatten(),
-                                    m.dkappa_pass.detach().float().flatten(),
-                                    m.dkappa_rem.detach().float().flatten()]) for m in self.mixers])
+        gs_parts = [e.g_state_base.detach().float().flatten(), e.g_state_pass.detach().float().flatten()]
+        gm_parts = [e.g_mix_base.detach().float().flatten(), e.g_mix_pass.detach().float().flatten()]
+        if e.use_rem:
+            gs_parts.append(e.g_state_rem.detach().float().flatten())
+            gm_parts.append(e.g_mix_rem.detach().float().flatten())
+        g_state_all = torch.cat(gs_parts)
+        g_mix_all = torch.cat(gm_parts)
+        gammas = torch.cat([torch.cat([m.gamma.detach().float().flatten(), m.gamma_pass.detach().float().flatten()]
+                                      + ([m.gamma_rem.detach().float().flatten()] if m.use_rem else []))
+                            for m in self.mixers])
+        dks = torch.cat([torch.cat([m.delta_kappa.detach().float().flatten(), m.dkappa_pass.detach().float().flatten()]
+                                   + ([m.dkappa_rem.detach().float().flatten()] if m.use_rem else []))
+                         for m in self.mixers])
         out = {
             "g_state_base_mean": round(e.g_state_base.detach().float().abs().mean().item(), 5),
             "g_state_base_max": round(e.g_state_base.detach().float().abs().max().item(), 5),
@@ -304,6 +349,11 @@ class LoopedQwen35(nn.Module):
                     out["step_norms"] = [
                         round(((ms[p].float() - ms[p - 1].float()).norm(dim=-1) /
                                ms[p].float().norm(dim=-1).clamp_min(1e-6)).mean().item(), 5)
+                        for p in range(1, T_eval)
+                    ]
+                if self.halt is not None and T_eval >= 2:
+                    out["halt_p_mean"] = [
+                        round(torch.sigmoid(self.halt(ms[p], ms[p - 1], min(p - 1, self.cfg.slots - 1))).mean().item(), 4)
                         for p in range(1, T_eval)
                     ]
                 if self.has_lora:

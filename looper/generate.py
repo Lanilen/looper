@@ -46,13 +46,14 @@ def _apply_omega(ms, p, omega, think_mask=None):
 
 
 def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_tau=None, stats=None,
-             is_prefill=False, think_mask=None):
+             is_prefill=False, think_mask=None, halt_thr=None):
     """Logits for the last position.
-    - Never applies LoopCD (`omega`) or `exit_tau` during prompt prefill (`is_prefill=True` or `ids.shape[1] > 1`),
-      keeping coda KV/DeltaNet prompt caches uncorrupted.
+    - Never applies LoopCD (`omega`), `exit_tau`, or `halt_thr` during prompt prefill (`is_prefill=True` or
+      `ids.shape[1] > 1`), keeping coda KV/DeltaNet prompt caches uncorrupted.
     - During decode, LoopCD (`omega`) is gated strictly by `think_mask` (True only while inside <think>).
-    - `exit_tau`: run T passes during decode and read each token out at the first pass p >= 1 whose
-      step ||m_p - m_{p-1}|| / ||m_p|| is below tau (else the last), nudged by omega if thinking."""
+    - `halt_thr`: if `lm.halt` is present, read each decode token out at the first pass p >= 1 whose learned
+      `sigmoid(halt(m_p, m_{p-1}, pi)) >= halt_thr` (can exit right at T=2!).
+    - `exit_tau`: step-norm fallback rule (`||m_p - m_{p-1}|| / ||m_p|| < exit_tau`)."""
     tm = lm.base.model
     emb = tm.embed_tokens(ids)
     pos = pos2d[None].expand(4, -1, -1)
@@ -74,13 +75,27 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_ta
     else:
         for il in range(cs, ce):
             h = lm._layer(il, h, kw, cache=caches[0])
-        rem_as = lm.cfg.t_max if (exit_tau is not None and not prefill) else None
+        use_halt = (halt_thr is not None and lm.halt is not None and not prefill and T >= 2)
+        use_tau = (not use_halt and exit_tau is not None and not prefill and T >= 2)
+        rem_as = lm.cfg.t_max if ((use_halt or use_tau) and lm.cfg.use_rem) else None
         ms = lm.passes(kw, anchor, h, T, caches=caches, momentum=momentum, rem_as=rem_as)
-        if exit_tau is not None and not prefill and T >= 2:
+        if use_halt:
+            probs = torch.stack([
+                torch.sigmoid(lm.halt(ms[p], ms[p - 1], min(p - 1, lm.cfg.slots - 1)))
+                for p in range(1, T)
+            ])   # (T-1, B, L)
+            settled = probs >= halt_thr
+            first = torch.where(settled.any(0), settled.float().argmax(0) + 1, torch.full_like(probs[0], T - 1).long())
+            cand = torch.stack([_apply_omega(ms, p, omega, eff_think_mask) for p in range(1, T)])
+            idx = (first - 1)[None, ..., None].expand(1, *cand.shape[1:])
+            out = cand.gather(0, idx)[0]
+            if stats is not None:
+                stats.setdefault("exit", []).extend((first[:, -1] + 1).tolist())
+                stats.setdefault("halt_probs", []).append(probs[:, :, -1].float().cpu())
+        elif use_tau:
             steps = torch.stack([((ms[p].float() - ms[p - 1].float()).norm(dim=-1) /
                                   ms[p].float().norm(dim=-1).clamp_min(1e-6)) for p in range(1, T)])   # (T-1, B, L)
             settled = steps < exit_tau
-            # the first settled pass (1-based index into ms), else the last
             first = torch.where(settled.any(0), settled.float().argmax(0) + 1, torch.full_like(steps[0], T - 1).long())
             cand = torch.stack([_apply_omega(ms, p, omega, eff_think_mask) for p in range(1, T)])
             idx = (first - 1)[None, ..., None].expand(1, *cand.shape[1:])
@@ -113,7 +128,8 @@ def _sample(logits, temp, top_p, top_k, gen):
 
 @torch.no_grad()
 def generate(lm, tok, items, mode="loop", T=1, omega=0.0, thinking=True, max_new=4096, batch=16,
-             temp=0.6, top_p=0.95, top_k=20, seed=0, device="cuda", log=None, momentum=0.0, exit_tau=None, stats=None):
+             temp=0.6, top_p=0.95, top_k=20, seed=0, device="cuda", log=None, momentum=0.0,
+             exit_tau=None, halt_thr=None, stats=None):
     lm.eval()
     end = tok.convert_tokens_to_ids("<|im_end|>")
     think_end = tok.convert_tokens_to_ids("</think>")
@@ -137,7 +153,7 @@ def generate(lm, tok, items, mode="loop", T=1, omega=0.0, thinking=True, max_new
         done = torch.zeros(B, dtype=torch.bool, device=device)
         in_think = torch.full((B,), bool(thinking), dtype=torch.bool, device=device)
         logits = _forward(lm, ids, mask, pos, caches, mode, T, omega, momentum, exit_tau, None,
-                          is_prefill=True, think_mask=None)
+                          is_prefill=True, think_mask=None, halt_thr=halt_thr)
         last_pos = pos[:, -1]
         for step in range(max_new):
             nxt = _sample(logits, temp, top_p, top_k, gen)
@@ -154,10 +170,13 @@ def generate(lm, tok, items, mode="loop", T=1, omega=0.0, thinking=True, max_new
             live = ~done
             st = {} if stats is not None else None
             logits = _forward(lm, nxt[:, None], mask, last_pos[:, None], caches, mode, T, omega, momentum, exit_tau, st,
-                              is_prefill=False, think_mask=in_think)
+                              is_prefill=False, think_mask=in_think, halt_thr=halt_thr)
             if st and "exit" in st:
                 stats.setdefault("exit", []).extend(e for e, l in zip(st["exit"], live.tolist()) if l)
-                stats.setdefault("steps", []).append(st["steps"][0][:, live.cpu()])
+                if "steps" in st:
+                    stats.setdefault("steps", []).append(st["steps"][0][:, live.cpu()])
+                if "halt_probs" in st:
+                    stats.setdefault("halt_probs", []).append(st["halt_probs"][0][:, live.cpu()])
         for it, o in zip(chunk, outs):
             text = tok.decode(o, skip_special_tokens=False)
             think = o.index(think_end) if think_end in o else (len(o) if thinking else 0)

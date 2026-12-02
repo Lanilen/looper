@@ -43,6 +43,7 @@ def analyze_adapter(lm, tok, items, dev, max_depth=6, batch=16, max_len=1024):
     # and also record exact fixed-T predictions for T=1..T_train for comparison.
     all_steps_ans = [[] for _ in range(T_run - 1)]     # step p+2 (index p = 0..T_run-2): ||m_{p+1} - m_p|| / ||m_{p+1}||
     all_steps_all = [[] for _ in range(T_run - 1)]     # all non-pad positions
+    all_halt_ans = [[] for _ in range(T_run - 1)] if lm.halt is not None else None
     item_rows = []
 
     for b0 in range(0, len(items), batch):
@@ -52,17 +53,23 @@ def analyze_adapter(lm, tok, items, dev, max_depth=6, batch=16, max_len=1024):
         nonpad = x != pad
         kw, anchor, m0 = lm.stem(x)
 
-        # Single trajectory up to T_run using rem_as=T_train (early-exit view: every pass p=1..T_run-1 on one path)
+        # Single trajectory up to T_run using rem_as=T_train (when use_rem=False, rem_as has no effect!)
         ms = lm.passes(kw, anchor, m0, T_run, rem_as=T_train)
 
-        # Step norms at each pass transition p = 1..T_run-1 (pass count = p+1 = 2..T_run)
+        # Step norms & optional learned halt probabilities at each pass transition p = 1..T_run-1 (pass count = p+1)
         step_tensors = []
+        halt_tensors = []
         for p in range(1, T_run):
             sn = (ms[p].float() - ms[p - 1].float()).norm(dim=-1) / ms[p].float().norm(dim=-1).clamp_min(1e-6)
             step_tensors.append(sn)
             all_steps_ans[p - 1].append(sn[ans_mask].cpu())
             all_steps_all[p - 1].append(sn[nonpad].cpu())
+            if lm.halt is not None:
+                hp = torch.sigmoid(lm.halt(ms[p], ms[p - 1], min(p - 1, lm.cfg.slots - 1)))
+                halt_tensors.append(hp)
+                all_halt_ans[p - 1].append(hp[ans_mask].cpu())
         steps_stack = torch.stack(step_tensors, dim=0)   # (T_run-1, B, L)
+        halt_stack = torch.stack(halt_tensors, dim=0) if lm.halt is not None else None
 
         # Per-pass logits/CE/exact on answer tokens along this trajectory (p=0 = stock T=1, p>=1 = coda lora on)
         pass_exact = []   # list of (B,) bool
@@ -87,11 +94,13 @@ def analyze_adapter(lm, tok, items, dev, max_depth=6, batch=16, max_len=1024):
             pass_ce.append(ce_items)
             pass_pred.append(pr_items)
 
-        # Per-item step norms (max across the item's answer tokens for each pass 2..T_run)
+        # Per-item step norms (max across the item's answer tokens) & halt probs (min across answer tokens = most cautious)
         for b, it in enumerate(chunk):
             am = ans_mask[b]
             item_sn = [round(float(steps_stack[p, b, am].max().item()), 5) for p in range(T_run - 1)]
             item_sn_mean = [round(float(steps_stack[p, b, am].mean().item()), 5) for p in range(T_run - 1)]
+            item_hp = ([round(float(halt_stack[p, b, am].min().item()), 5) for p in range(T_run - 1)]
+                       if halt_stack is not None else None)
             # Oracle settle pass (1..T_train): earliest pass p where prediction equals T_train prediction & never changes after
             ref_pred = pass_pred[T_train - 1][b]
             settle = T_train
@@ -109,6 +118,7 @@ def analyze_adapter(lm, tok, items, dev, max_depth=6, batch=16, max_len=1024):
                 "ce": [round(pass_ce[p][b], 4) for p in range(T_run)],
                 "step_max": item_sn,
                 "step_mean": item_sn_mean,
+                "halt_min": item_hp,
                 "oracle_settle": settle,
                 "first_ok": first_ok,
             })
@@ -180,6 +190,42 @@ def analyze_adapter(lm, tok, items, dev, max_depth=6, batch=16, max_len=1024):
                 "chain_sum_mean_by_terms": {lv: round(st.mean(v), 2) for lv, v in sorted(by_level.items())},
             }
         out[f"exit_sweep_{cap_name}"] = sweep
+
+    if lm.halt is not None:
+        out["halt_probs_ans"] = {f"p{p+2}": _quantiles(torch.cat(all_halt_ans[p])) for p in range(T_run - 1)}
+        # AUROC of p_exit(p=2) predicting oracle_settle <= 2
+        pos = [r["halt_min"][0] for r in item_rows if r["oracle_settle"] <= 2]
+        neg = [r["halt_min"][0] for r in item_rows if r["oracle_settle"] > 2]
+        if pos and neg:
+            wins = sum((1.0 if a > b else (0.5 if a == b else 0.0)) for a in pos for b in neg)
+            out["halt_p2_auroc"] = round(wins / (len(pos) * len(neg)), 4)
+        thrs = [0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.85, 0.9, 0.95]
+        hsweep = {}
+        for thr in thrs:
+            exits, oks, ces = [], [], []
+            by_level = defaultdict(list)
+            for r in item_rows:
+                ex = T_train
+                for p in range(2, T_train + 1):
+                    if r["halt_min"][p - 2] >= thr:
+                        ex = p
+                        break
+                exits.append(ex)
+                oks.append(r["exact"][ex - 1])
+                ces.append(r["ce"][ex - 1])
+                if r["task"] == "chain_sum":
+                    by_level[r["level"]].append(ex)
+            hsweep[str(thr)] = {
+                "acc": round(sum(oks) / len(oks), 4),
+                "ce": round(st.mean(ces), 4),
+                "exit_median": st.median(exits),
+                "exit_mean": round(st.mean(exits), 3),
+                "exit_p90": sorted(exits)[int(0.9 * (len(exits) - 1))],
+                "exit_max": max(exits),
+                "hist": {p: exits.count(p) for p in range(2, T_train + 1)},
+                "chain_sum_mean_by_terms": {lv: round(st.mean(v), 2) for lv, v in sorted(by_level.items())},
+            }
+        out[f"halt_sweep_cap_T{T_train}"] = hsweep
     return out
 
 
@@ -218,6 +264,13 @@ def main():
         print(f"  exit_sweep (cap T={cfg.t_max}):")
         for tau, s in res[f"exit_sweep_cap_T{cfg.t_max}"].items():
             print(f"    tau={tau:>4s}: acc={s['acc']:.3f} ce={s['ce']:.3f} | exit med={s['exit_median']} mean={s['exit_mean']:.2f} p90={s['exit_p90']} max={s['exit_max']} hist={s['hist']}")
+        if f"halt_sweep_cap_T{cfg.t_max}" in res:
+            print(f"  halt_probs_ans (p2 AUROC={res.get('halt_p2_auroc')}):")
+            for k, q in res["halt_probs_ans"].items():
+                print(f"    {k}: {q}")
+            print(f"  halt_sweep (learned HaltingHead, cap T={cfg.t_max}):")
+            for thr, s in res[f"halt_sweep_cap_T{cfg.t_max}"].items():
+                print(f"    thr={thr:>4s}: acc={s['acc']:.3f} ce={s['ce']:.3f} | exit med={s['exit_median']} mean={s['exit_mean']:.2f} p90={s['exit_p90']} max={s['exit_max']} hist={s['hist']} | cs_by_terms={s['chain_sum_mean_by_terms']}")
         del lm, base
         torch.cuda.empty_cache()
     if a.out:

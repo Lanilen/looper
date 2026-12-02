@@ -175,6 +175,45 @@ def main():
     assert lm_pure.entry.g_state_base.grad is not None and lm_pure.entry.g_state_base.grad.abs().max().item() > 0
     print(f"  Pure-Loop (zero LoRA, {sum(p.numel() for p in lm_pure.adapter_state().values())/1e6:.2f}M params): OK")
 
+    # Early-exit architecture check: use_rem=False (pass invariance across T) + HaltingHead (init, grad, decode)
+    base3 = Qwen3_5ForCausalLM.from_pretrained(PATH, dtype=DT).to(DEV).eval()
+    cfg_ee = LoopConfig.for_model(n, hidden_size=d, scale_ranks=True, t_max=4, use_rem=False, halt_head=True, halt_hidden=64)
+    lm_ee = LoopedQwen35(base3, cfg_ee).to(DEV)
+    assert lm_ee.halt is not None
+    assert not any("_rem" in k or "rem_delta" in k for k in lm_ee.adapter_state()), "use_rem=False must omit rem_* params!"
+    for k in ("halt.norm_m", "halt.norm_d", "halt.fc1.bias", "halt.fc2.bias", "halt.pass_bias"):
+        assert LoopedQwen35.is_no_weight_decay_key(k), f"{k} must be no_wd"
+    for k in ("halt.fc1.weight", "halt.fc2.weight"):
+        assert not LoopedQwen35.is_no_weight_decay_key(k), f"{k} must be wd"
+    with torch.no_grad():
+        # Perturb all adapter weights -> verify pass 1 is BIT-IDENTICAL between T=2 and T=4 (rem-invariance!)
+        for k, p in lm_ee.adapter_state().items():
+            p.add_(torch.randn_like(p) * (0.05 if "lora_b" not in k else 0.005))
+        kw3, anc3, m0_3 = lm_ee.stem(ids)
+        ms2 = lm_ee.passes(kw3, anc3, m0_3, 2)
+        ms4 = lm_ee.passes(kw3, anc3, m0_3, 4)
+        assert torch.equal(ms2[1], ms4[1]), "use_rem=False must make pass 1 bit-identical across T=2 and T=4!"
+        tel_ee = lm_ee.gate_telemetry(kw3, anc3, m0_3, T=4)
+        assert "halt_p_mean" in tel_ee and len(tel_ee["halt_p_mean"]) == 3
+    # Verify HaltingHead receives gradients with detached core states and core receives zero grad from halt loss
+    lm_ee.zero_grad(set_to_none=True)
+    h_lg = lm_ee.halt(ms4[1].detach(), ms4[0].detach(), 0)
+    torch.nn.functional.binary_cross_entropy_with_logits(h_lg, torch.ones_like(h_lg)).backward()
+    assert lm_ee.halt.fc1.weight.grad is not None and lm_ee.halt.pass_bias.grad is not None
+    assert lm_ee.entry.g_state_base.grad is None, "detached halt loss must not leak grad to core!"
+    # Verify chunked_supervised_losses return_tok_stats under checkpointing
+    from looper.train import chunked_supervised_losses
+    lm_ee.zero_grad(set_to_none=True)
+    kw3, anc3, m0_3 = lm_ee.stem(ids)
+    ms_tr = lm_ee.passes(kw3, anc3, m0_3, 2, ckpt=True)
+    sn_tr, _ = lm_ee.coda(kw3, ms_tr[1], lora=True, ckpt=True)
+    ce_m, kl_m, ce_v, pr_v = chunked_supervised_losses(
+        lm_ee, sn_tr[:, -4:].reshape(-1, d), ids[:, -4:].reshape(-1), None, None, None, return_tok_stats=True
+    )
+    ce_m.backward()
+    assert ce_v.shape == (8,) and pr_v.shape == (8,) and not ce_v.requires_grad
+    print("  Early-exit (use_rem=False invariance + HaltingHead + return_tok_stats): OK")
+
     print("all checks passed")
 
 
