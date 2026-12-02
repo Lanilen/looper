@@ -78,7 +78,8 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_ta
         use_halt = (halt_thr is not None and lm.halt is not None and not prefill and T >= 2)
         use_tau = (not use_halt and exit_tau is not None and not prefill and T >= 2)
         rem_as = lm.cfg.t_max if ((use_halt or use_tau) and lm.cfg.use_rem) else None
-        ms = lm.passes(kw, anchor, h, T, caches=caches, momentum=momentum, rem_as=rem_as)
+        eff_mom = 0.0 if prefill else momentum
+        ms = lm.passes(kw, anchor, h, T, caches=caches, momentum=eff_mom, rem_as=rem_as)
         if use_halt:
             probs = torch.stack([
                 torch.sigmoid(lm.halt(ms[p], ms[p - 1], min(p - 1, lm.cfg.slots - 1)))

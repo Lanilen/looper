@@ -639,12 +639,19 @@ def cmd_run(a):
 
             base = Qwen3_5ForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to("cuda").eval()
             if a.adapter:
-                lm = LoopedQwen35.load(base, a.adapter).to("cuda").eval()
+                cfg_path = a.adapter.rsplit(".", 1)[0] + ".json"
+                cfg = LoopConfig(**json.load(open(cfg_path)))
+                lm = LoopedQwen35(base, cfg).to("cuda").eval()
+                lm.load(a.adapter)
             else:
                 lm = LoopedQwen35(base, LoopConfig.for_model(base.config.num_hidden_layers)).to("cuda").eval()
             omega = a.omega
             if isinstance(omega, str) and not omega.startswith("aitken"):
                 omega = float(omega)
+            if isinstance(a.momentum, str) and "," in a.momentum:
+                mom = [float(x) for x in a.momentum.split(",")]
+            else:
+                mom = float(a.momentum)
 
             t0 = time.time()
             # Group todo by sample index so batched HF generate uses clean seeds
@@ -656,7 +663,7 @@ def cmd_run(a):
                 res = generate(
                     lm, tok, items_s, mode=a.hf_mode, T=a.T,
                     max_new=a.max_tokens, batch=a.par, temp=a.temp, top_p=a.top_p, top_k=a.top_k,
-                    seed=1000 * s, thinking=thinking, omega=omega, momentum=a.momentum,
+                    seed=1000 * s, thinking=thinking, omega=omega, momentum=mom,
                     exit_tau=a.exit_tau, halt_thr=a.halt_thr,
                     log=lambda m: print(f"[{a.set} s{s}] {m}", flush=True),
                 )
@@ -748,7 +755,7 @@ def main():
     ap.add_argument("--hf-mode", choices=["loop", "control"], default="loop")
     ap.add_argument("--T", type=int, default=1)
     ap.add_argument("--omega", default="0.0")
-    ap.add_argument("--momentum", type=float, default=0.0)
+    ap.add_argument("--momentum", default="0.0", help="float or comma-separated per-pass schedule e.g. 0.01,0.02,0.04,0.08")
     ap.add_argument("--exit-tau", type=float, default=None)
     ap.add_argument("--halt-thr", type=float, default=None)
     ap.add_argument("--out", default="")
