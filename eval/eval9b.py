@@ -536,7 +536,8 @@ def enforce_quarantine(set_: str, out_path: str):
         os.makedirs(os.path.dirname(ap), mode=0o700, exist_ok=True)
 
 
-def post_completion(port: int, prompt: str, max_tokens: int, temp: float, top_p: float, top_k: int, seed: int) -> dict:
+def post_completion(port: int, prompt: str, max_tokens: int, temp: float, top_p: float, top_k: int, seed: int,
+                    stop_tok: str = "<|im_end|>") -> dict:
     body = {
         "prompt": prompt,
         "n_predict": max_tokens,
@@ -544,7 +545,7 @@ def post_completion(port: int, prompt: str, max_tokens: int, temp: float, top_p:
         "top_p": top_p,
         "top_k": top_k,
         "seed": seed,
-        "stop": ["<|im_end|>"],
+        "stop": [stop_tok],
         "cache_prompt": False,
     }
     req = urllib.request.Request(
@@ -578,6 +579,12 @@ def cmd_run(a):
         from transformers import AutoTokenizer
         tok = AutoTokenizer.from_pretrained(a.model)
         thinking = (a.mode == "think")
+        if a.stop_tok:
+            stop_str = a.stop_tok
+        else:
+            cand = tok.convert_tokens_to_ids("<|im_end|>")
+            stop_str = "<|im_end|>" if (cand is not None and cand != tok.unk_token_id) else (tok.eos_token or "<|im_end|>")
+        think_end_str = a.think_end_tok
 
         if a.backend == "server":
             import threading
@@ -590,12 +597,12 @@ def cmd_run(a):
                     p["messages"], add_generation_prompt=True, enable_thinking=thinking, tokenize=False
                 )
                 ts = time.time()
-                resp = post_completion(a.port, prompt_str, a.max_tokens, a.temp, a.top_p, a.top_k, 1000 * s + i)
+                resp = post_completion(a.port, prompt_str, a.max_tokens, a.temp, a.top_p, a.top_k, 1000 * s + i, stop_tok=stop_str)
                 raw = resp.get("content") or ""
                 stop_type = resp.get("stop_type", "")
                 finish = "length" if (resp.get("stopped_limit") or stop_type == "limit") else "stop"
-                if thinking and "</think>" in raw:
-                    reasoning, content = raw.rsplit("</think>", 1)
+                if thinking and think_end_str in raw:
+                    reasoning, content = raw.rsplit(think_end_str, 1)
                     think_tok = len(tok.encode(reasoning, add_special_tokens=False))
                 elif thinking:
                     reasoning, content = raw, ""
@@ -633,18 +640,19 @@ def cmd_run(a):
 
         elif a.backend == "hf":
             import torch
-            from transformers import Qwen3_5ForCausalLM
+            from looper.backbones import load_base_model, detect_backbone
             from looper.model import LoopConfig, LoopedQwen35
             from looper.generate import generate
 
-            base = Qwen3_5ForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to("cuda").eval()
+            base = load_base_model(a.model, dtype=torch.bfloat16).to("cuda").eval()
+            bb = detect_backbone(base)
             if a.adapter:
                 cfg_path = a.adapter.rsplit(".", 1)[0] + ".json"
-                cfg = LoopConfig(**json.load(open(cfg_path)))
+                cfg = LoopConfig.from_dict(json.load(open(cfg_path)))
                 lm = LoopedQwen35(base, cfg).to("cuda").eval()
                 lm.load(a.adapter)
             else:
-                lm = LoopedQwen35(base, LoopConfig.for_model(base.config.num_hidden_layers)).to("cuda").eval()
+                lm = LoopedQwen35(base, LoopConfig.for_model(bb.n_layers, interval=bb.macro_block_size)).to("cuda").eval()
             omega = a.omega
             if isinstance(omega, str) and not omega.startswith("aitken"):
                 omega = float(omega)
@@ -767,6 +775,8 @@ def main():
     ap.add_argument("--top-k", type=int, default=20)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=8)
+    ap.add_argument("--stop-tok", default="", help="override stop/EOS token string (auto-detected if empty)")
+    ap.add_argument("--think-end-tok", default="</think>", help="closing think tag string")
     ap.add_argument("--no-grade", action="store_true")
     a = ap.parse_args()
 

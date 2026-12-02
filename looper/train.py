@@ -374,13 +374,16 @@ def main():
     if a.halt_head and not a.anytime:
         raise SystemExit("--halt-head requires --anytime (needs per-pass targets to supervise halting)")
 
-    from transformers import AutoTokenizer, Qwen3_5ForCausalLM
+    from transformers import AutoTokenizer
+    from looper.backbones import load_base_model, detect_backbone, resolve_special_tokens
     torch.manual_seed(a.seed)
     rng = random.Random(a.seed)
     os.makedirs(a.out, exist_ok=True)
     dev = a.device
     tok = AutoTokenizer.from_pretrained(a.model)
-    base = Qwen3_5ForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to(dev)
+    base = load_base_model(a.model, dtype=torch.bfloat16).to(dev)
+    bb = detect_backbone(base)
+    sp_toks = resolve_special_tokens(tok)
     cfg_kw = {
         "t_max": a.t_max, "momentum": a.momentum,
         "use_rem": not a.no_rem, "halt_head": a.halt_head, "halt_hidden": a.halt_hidden,
@@ -399,9 +402,9 @@ def main():
         cfg_kw["lora_rank"] = 0
         cfg_kw["coda_lora_layers"] = 0
     cfg = LoopConfig.for_model(
-        base.config.num_hidden_layers,
-        interval=getattr(base.config, "full_attention_interval", 4),
-        hidden_size=base.config.hidden_size,
+        bb.n_layers,
+        interval=bb.macro_block_size,
+        hidden_size=bb.hidden_size,
         scale_ranks=a.scale_ranks,
         **cfg_kw,
     )
@@ -463,11 +466,7 @@ def main():
     if a.freeze_lora_steps > 0 and lm.has_lora and not a.control:
         lm.set_lora_requires_grad(False)
 
-    stop_token_id = None
-    if a.lam_stop > 0.0:
-        st_ids = tok.encode("</think>", add_special_tokens=False)
-        if st_ids:
-            stop_token_id = int(st_ids[-1])
+    stop_token_id = sp_toks["think_end_id"] if a.lam_stop > 0.0 else None
 
     log = open(f"{a.out}/log.jsonl", "a")
     meta = {

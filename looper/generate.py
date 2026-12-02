@@ -6,10 +6,9 @@ their own caches (T=1: the stock model); "control" runs the core once with its L
 Every pass reads the same positions; pass p keeps its own attention KV and DeltaNet states (caches[p]).
 """
 import torch
-
-import transformers.models.qwen3_5.modeling_qwen3_5 as M
 from transformers.cache_utils import DynamicCache
 
+from looper.backbones import resolve_special_tokens
 from looper.model import loopcd
 
 
@@ -54,13 +53,7 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_ta
     - `halt_thr`: if `lm.halt` is present, read each decode token out at the first pass p >= 1 whose learned
       `sigmoid(halt(m_p, m_{p-1}, pi)) >= halt_thr` (can exit right at T=2!).
     - `exit_tau`: step-norm fallback rule (`||m_p - m_{p-1}|| / ||m_p|| < exit_tau`)."""
-    tm = lm.base.model
-    emb = tm.embed_tokens(ids)
-    pos = pos2d[None].expand(4, -1, -1)
-    text_pos, pos3 = pos[0], pos[1:]
-    mk = {"config": tm.config, "inputs_embeds": emb, "attention_mask": mask, "cache": caches[0], "position_ids": text_pos}
-    kw = {"pe": tm.rotary_emb(emb, pos3), "text_pos": text_pos,
-          "masks": {"full_attention": M.create_causal_mask(**mk), "linear_attention": M.create_recurrent_attention_mask(**mk)}}
+    emb, kw = lm.backbone.prepare_decode(ids, mask, pos2d, caches[0])
     cs, ce = lm.cfg.core_start, lm.cfg.core_end
     prefill = bool(is_prefill or ids.shape[1] > 1)
     eff_think_mask = None if prefill else think_mask
@@ -107,9 +100,9 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_ta
         else:
             out = _apply_omega(ms, T - 1, omega, eff_think_mask) if T >= 2 else ms[-1]
         coda_lora = T > 1
-    for il in range(ce, len(tm.layers)):
+    for il in range(ce, lm.backbone.n_layers):
         out = lm._layer(il, out, kw, coda=coda_lora, cache=caches[0])
-    return lm.base.lm_head(tm.norm(out[:, -1:]))[:, 0].float()
+    return lm.backbone.lm_head(lm.backbone.final_norm(out[:, -1:]))[:, 0].float()
 
 
 def _sample(logits, temp, top_p, top_k, gen):
@@ -132,8 +125,9 @@ def generate(lm, tok, items, mode="loop", T=1, omega=0.0, thinking=True, max_new
              temp=0.6, top_p=0.95, top_k=20, seed=0, device="cuda", log=None, momentum=0.0,
              exit_tau=None, halt_thr=None, stats=None):
     lm.eval()
-    end = tok.convert_tokens_to_ids("<|im_end|>")
-    think_end = tok.convert_tokens_to_ids("</think>")
+    sp = resolve_special_tokens(tok)
+    end = sp["stop_id"]
+    think_end = sp["think_end_id"]
     pad = tok.pad_token_id if tok.pad_token_id is not None else end
     n_caches = 1 if mode == "control" else max(1, T)
     results = []

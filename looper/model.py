@@ -25,13 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-import transformers.models.qwen3_5.modeling_qwen3_5 as M
-
-TARGETS = {
-    "linear_attn": ("in_proj_qkv", "in_proj_b", "in_proj_a", "out_proj"),
-    "self_attn": ("q_proj", "k_proj", "v_proj", "o_proj"),
-    "mlp": ("up_proj", "down_proj"),
-}
+from looper.backbones import DEFAULT_LORA_TARGETS as TARGETS, detect_backbone
 
 
 @dataclasses.dataclass
@@ -218,24 +212,26 @@ def loopcd(m_last, m_ref, omega):
 
 
 class LoopedQwen35(nn.Module):
-    """base: a Qwen3_5ForCausalLM (frozen). Only the adapter's parameters train."""
+    """Frozen causal LM with a recurrent-depth loop adapter.
+    Works on Qwen3.5 (hybrid GDN+FullAttn) and any backbone supported by `looper.backbones`
+    (including standard dense CausalLMs and upcoming Qwen 4 variants)."""
 
     def __init__(self, base, cfg: LoopConfig):
         super().__init__()
         self.base, self.cfg = base, cfg
+        self.backbone = detect_backbone(base)
         for p in base.parameters():
             p.requires_grad_(False)
-        tm = base.model
-        d = tm.config.hidden_size
-        interval = getattr(tm.config, "full_attention_interval", 4)
+        d = self.backbone.hidden_size
+        interval = self.backbone.macro_block_size
         self.ctx = _Ctx()
-        types = tm.config.layer_types
-        n_layers = len(tm.layers)
+        types = self.backbone.layer_types
+        n_layers = self.backbone.n_layers
         assert 0 < cfg.core_start < cfg.core_end < n_layers, (
             f"require 0 < core_start < core_end < {n_layers} (got {cfg.core_start}..{cfg.core_end})"
         )
         assert cfg.core_start % interval == 0 and cfg.core_end % interval == 0, (
-            f"core_start/core_end must be multiples of full_attention_interval={interval} "
+            f"core_start/core_end must be multiples of macro_block_size={interval} "
             f"(got {cfg.core_start}..{cfg.core_end})"
         )
         self.entry = WorkspaceEntry(d, cfg.entry_rank, cfg.slots, use_rem=cfg.use_rem)
@@ -252,17 +248,14 @@ class LoopedQwen35(nn.Module):
         core_layers = list(range(cfg.core_start, cfg.core_end)) if cfg.lora_rank > 0 else []
         coda_layers = list(range(cfg.core_end, coda_end)) if cfg.eff_coda_lora_rank > 0 else []
         for il in core_layers + coda_layers:
-            layer, coda = tm.layers[il], il >= cfg.core_end
+            layer, coda = self.backbone.layers[il], il >= cfg.core_end
             r = cfg.eff_coda_lora_rank if coda else cfg.lora_rank
-            for mod_name, projs in TARGETS.items():
-                mod = getattr(layer, mod_name, None)
-                if mod is None:
-                    continue
-                for pn in projs:
-                    lin = LoRALinear(getattr(mod, pn), r, cfg.lora_alpha, None if coda else cfg.slots,
-                                     self.ctx, coda, use_rem=cfg.use_rem)
-                    setattr(mod, pn, lin)
-                    self.loras[f"{'coda' if coda else 'core'}.{il}.{mod_name}.{pn}".replace(".", "__")] = lin
+            for mod_name, pn, base_lin in self.backbone.lora_targets_for_layer(layer):
+                mod = getattr(layer, mod_name)
+                lin = LoRALinear(base_lin, r, cfg.lora_alpha, None if coda else cfg.slots,
+                                 self.ctx, coda, use_rem=cfg.use_rem)
+                setattr(mod, pn, lin)
+                self.loras[f"{'coda' if coda else 'core'}.{il}.{mod_name}.{pn}".replace(".", "__")] = lin
         self.layer_types = types
         self._adapter_keys = [k for k, v in self.named_parameters() if v.requires_grad]
 
@@ -381,25 +374,15 @@ class LoopedQwen35(nn.Module):
 
     # -- forward pieces
     def prepare(self, input_ids):
-        """Embeddings and the per-layer arguments, as Qwen3_5TextModel.forward builds them (no cache)."""
-        tm = self.base.model
-        emb = tm.embed_tokens(input_ids)
-        pos = torch.arange(emb.shape[1], device=emb.device).view(1, 1, -1).expand(4, emb.shape[0], -1)
-        text_pos, pos = pos[0], pos[1:]
-        mk = {"config": tm.config, "inputs_embeds": emb, "attention_mask": None, "cache": None, "position_ids": text_pos}
-        masks = {"full_attention": M.create_causal_mask(**mk), "linear_attention": M.create_recurrent_attention_mask(**mk)}
-        pe = tm.rotary_emb(emb, pos)
-        return emb, {"pe": pe, "masks": masks, "text_pos": text_pos}
+        """Embeddings and per-layer arguments via the detected BackboneAdapter (no cache)."""
+        return self.backbone.prepare_train(input_ids)
 
     def _layer(self, il, h, kw, pi=None, ri=None, coda=False, ckpt=False, cache=None):
-        layer = self.base.model.layers[il]
-
         def run(x):
             c = self.ctx
             c.pi, c.ri, c.coda = pi, ri, coda
             try:
-                return layer(x, position_embeddings=kw["pe"], attention_mask=kw["masks"][self.layer_types[il]],
-                             position_ids=kw["text_pos"], cache=cache, use_cache=cache is not None)
+                return self.backbone.call_layer(il, x, kw, cache=cache)
             finally:
                 c.pi = c.ri = None
                 c.coda = False
@@ -452,9 +435,9 @@ class LoopedQwen35(nn.Module):
 
     def coda(self, kw, h, lora=True, ckpt=False):
         """The layers after the core and the final norm: (normed, pre_norm)."""
-        for il in range(self.cfg.core_end, len(self.base.model.layers)):
+        for il in range(self.cfg.core_end, self.backbone.n_layers):
             h = self._layer(il, h, kw, coda=lora, ckpt=ckpt)
-        return self.base.model.norm(h), h
+        return self.backbone.final_norm(h), h
 
     def forward(self, input_ids, T=1, omega=0.0):
         """Logits at depth T (LoopCD with omega > 0 and T >= 2). T=1 is the stock model."""
@@ -462,4 +445,7 @@ class LoopedQwen35(nn.Module):
         ms = self.passes(kw, anchor, m0, T)
         h = loopcd(ms[-1], ms[-2], omega) if omega and T >= 2 else ms[-1]
         normed, _ = self.coda(kw, h, lora=T > 1)
-        return self.base.lm_head(normed)
+        return self.backbone.lm_head(normed)
+
+
+LoopedLM = LoopedQwen35

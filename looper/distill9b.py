@@ -309,7 +309,8 @@ def grade_one(payload: tuple[dict, str]) -> tuple[bool, str]:
     return False, f"unknown_verify:{v}"
 
 
-def post_completion(port: int, prompt: str, max_tokens: int, temp: float, top_p: float, top_k: int, seed: int) -> dict:
+def post_completion(port: int, prompt: str, max_tokens: int, temp: float, top_p: float, top_k: int, seed: int,
+                    stop_tok: str = "<|im_end|>") -> dict:
     body = {
         "prompt": prompt,
         "n_predict": max_tokens,
@@ -317,7 +318,7 @@ def post_completion(port: int, prompt: str, max_tokens: int, temp: float, top_p:
         "top_p": top_p,
         "top_k": top_k,
         "seed": seed,
-        "stop": ["<|im_end|>"],
+        "stop": [stop_tok],
         "cache_prompt": False,
     }
     req = urllib.request.Request(
@@ -347,6 +348,8 @@ def main():
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--top-k", type=int, default=20)
     ap.add_argument("--seed", type=int, default=100)
+    ap.add_argument("--stop-tok", default="", help="override stop/EOS token string (auto-detected if empty)")
+    ap.add_argument("--think-end-tok", default="</think>", help="closing think tag string")
     a = ap.parse_args()
 
     sh_idx, sh_tot = (int(x) for x in a.shard.split("/"))
@@ -354,7 +357,13 @@ def main():
 
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.model)
-    im_end_id = int(tok.convert_tokens_to_ids("<|im_end|>"))
+    if a.stop_tok:
+        stop_str = a.stop_tok
+    else:
+        cand = tok.convert_tokens_to_ids("<|im_end|>")
+        stop_str = "<|im_end|>" if (cand is not None and cand != tok.unk_token_id) else (tok.eos_token or "<|im_end|>")
+    im_end_id = int(tok.convert_tokens_to_ids(stop_str) if tok.convert_tokens_to_ids(stop_str) is not None else tok.eos_token_id)
+    think_end_str = a.think_end_tok
 
     # Verify HF tokenizer and llama-server tokenize Qwen3.5 chat special tokens identically
     probe_s = tok.apply_chat_template(
@@ -409,7 +418,7 @@ def main():
             return item, mode, prompt_ids, None, "prompt_too_long", 0.0
         n_pred = min(a.max_direct_tokens if mode == "direct" else a.max_tokens, rem_budget)
         ts = time.time()
-        resp = post_completion(a.port, prompt_str, n_pred, a.temp, a.top_p, a.top_k, a.seed + idx)
+        resp = post_completion(a.port, prompt_str, n_pred, a.temp, a.top_p, a.top_k, a.seed + idx, stop_tok=stop_str)
         dt = time.time() - ts
         return item, mode, prompt_ids, resp, None, dt
 
@@ -447,12 +456,12 @@ def main():
                     if stopped_limit:
                         status, why, keep = "limit", f"stop_type={stop_type}", False
                         think_tok, gen_tok = 0, int(resp.get("tokens_predicted") or 0)
-                    elif mode == "think" and "</think>" not in raw:
-                        status, why, keep = "no_think_end", "missing_</think>", False
+                    elif mode == "think" and think_end_str not in raw:
+                        status, why, keep = "no_think_end", f"missing_{think_end_str}", False
                         think_tok, gen_tok = 0, int(resp.get("tokens_predicted") or 0)
                     else:
                         if mode == "think":
-                            think_part, ans_part = raw.rsplit("</think>", 1)
+                            think_part, ans_part = raw.rsplit(think_end_str, 1)
                         else:
                             think_part, ans_part = "", raw
                         ok, why = gr_ex.submit(grade_one, (item, ans_part)).result()

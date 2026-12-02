@@ -214,6 +214,37 @@ def main():
     assert ce_v.shape == (8,) and pr_v.shape == (8,) and not ce_v.requires_grad
     print("  Early-exit (use_rem=False invariance + HaltingHead + return_tok_stats): OK")
 
+    # StandardCausalBackbone (dense Qwen2/3/4-style CausalLM) end-to-end check
+    from transformers import Qwen2Config, Qwen2ForCausalLM
+    from looper.model import LoopedLM
+    q2_cfg = Qwen2Config(
+        vocab_size=256, hidden_size=64, intermediate_size=128,
+        num_hidden_layers=6, num_attention_heads=4, num_key_value_heads=2,
+    )
+    q2_base = Qwen2ForCausalLM(q2_cfg).to(DEV).eval()
+    q2_ids = torch.randint(0, 256, (2, 12), device=DEV)
+    with torch.no_grad():
+        q2_ref = q2_base(q2_ids).logits.float()
+    q2_lcfg = LoopConfig.for_model(6, interval=1, hidden_size=64, scale_ranks=True, t_max=4, use_rem=False, halt_head=True)
+    q2_lm = LoopedLM(q2_base, q2_lcfg).to(DEV)
+    assert q2_lm.backbone.name == "standard_causal"
+    with torch.no_grad():
+        for T in (1, 2, 3, 4):
+            diff = (q2_lm(q2_ids, T=T).float() - q2_ref).abs().max().item()
+            assert diff < 1e-4, f"StandardCausalBackbone untrained T={T} diff {diff}"
+        # Cached prefill + 1-token decode parity vs uncached
+        c_list = [DynamicCache(config=q2_base.config) for _ in range(3)]
+        m_pre = torch.ones_like(q2_ids[:, :-1])
+        p_pre = torch.arange(q2_ids.shape[1] - 1, device=DEV).unsqueeze(0).expand(2, -1)
+        _ = _forward(q2_lm, q2_ids[:, :-1], m_pre, p_pre, c_list, "loop", 3, 0.0, is_prefill=True)
+        m_dec = torch.ones_like(q2_ids)
+        p_dec = torch.full((2, 1), q2_ids.shape[1] - 1, device=DEV)
+        lg_dec = _forward(q2_lm, q2_ids[:, -1:], m_dec, p_dec, c_list, "loop", 3, 0.0, is_prefill=False)
+        assert (lg_dec - q2_ref[:, -1]).abs().max().item() < 1e-4, "StandardCausalBackbone cached decode mismatch"
+    q2_lm(q2_ids, T=3).float().logsumexp(-1).mean().backward()
+    assert q2_lm.entry.g_state_base.grad is not None
+    print("  StandardCausalBackbone (dense CausalLM identity + cached decode + grads): OK")
+
     print("all checks passed")
 
 
