@@ -223,24 +223,40 @@ def sample_depth(rng, t_max, weights):
 
 def _score(rows, lm, normed, tgt, chunk, T, om):
     mask = tgt != -100
-    logits = lm.base.lm_head(normed[mask]).float()        # the answer positions only (the vocabulary is 248k)
-    ce = F.cross_entropy(logits, tgt[mask], reduction="none")
+    h_ans = normed[mask]
+    tg_ans = tgt[mask]
+    n_tok = len(tg_ans)
+    ce_sum = 0.0
+    preds = []
+    for i in range(0, n_tok, CHUNK):
+        lg = lm.base.lm_head(h_ans[i:i + CHUNK]).float()
+        ce_sum += F.cross_entropy(lg, tg_ans[i:i + CHUNK], reduction="sum").item()
+        preds.append(lg.argmax(-1))
+    pred_all = torch.cat(preds) if preds else tg_ans.new_empty(0)
     right = torch.ones_like(mask)
-    right[mask] = logits.argmax(-1) == tgt[mask]
+    if n_tok:
+        right[mask] = pred_all == tg_ans
     exact = right.all(-1)
+    # Per-item token counts & CE for domain breakdown on long traces
+    offset = 0
     for b, it in enumerate(chunk):
-        r = rows.setdefault((T, om, it["task"]), [0, 0, 0.0, 0])
-        r[0] += int(exact[b]); r[1] += 1
+        tk = it.get("task", it.get("domain", "trace"))
+        nb = int(mask[b].sum().item())
+        r = rows.setdefault((T, om, tk), [0, 0, 0.0, 0])
+        r[0] += int(exact[b]); r[1] += 1; r[3] += nb
+        offset += nb
     r_all = rows.setdefault((T, om, "all"), [0, 0, 0.0, 0])
-    r_all[0] += int(exact.sum()); r_all[1] += len(chunk); r_all[2] += ce.sum().item(); r_all[3] += int(mask.sum())
+    r_all[0] += int(exact.sum()); r_all[1] += len(chunk); r_all[2] += ce_sum; r_all[3] += n_tok
 
 
 @torch.no_grad()
 def depth_curve(lm, tok, items, dev, t_max, omega, batch=16, max_len=1024):
     lm.eval()
     rows = {}
-    for i in range(0, len(items), batch):
-        chunk = items[i:i + batch]
+    is_trace = bool(items and "prompt_ids" in items[0])
+    eff_batch = 1 if is_trace else batch
+    for i in range(0, len(items), eff_batch):
+        chunk = items[i:i + eff_batch]
         x, tgt, _ = collate([encode(tok, it, max_len) for it in chunk], tok.pad_token_id or 0, dev)
         kw, anchor, m0 = lm.stem(x)
         variants = [(T, 0.0) for T in range(1, t_max + 1)] + [(T, omega) for T in range(3, t_max + 1) if omega]
@@ -262,9 +278,11 @@ def depth_curve(lm, tok, items, dev, t_max, omega, batch=16, max_len=1024):
     out = {}
     for (T, om, task), (ok, n, ce, nt) in sorted(rows.items(), key=lambda kv: (kv[0][1], str(kv[0][0]), kv[0][2])):
         name = f"T{T}" + (f"+cd{om}" if om else "")
-        out.setdefault(name, {})[task] = round(ok / n, 4)
+        if not is_trace:
+            out.setdefault(name, {})[task] = round(ok / n, 4)
         if task == "all":
-            out[name]["ce"] = round(ce / max(nt, 1), 4)
+            out.setdefault(name, {})["ce"] = round(ce / max(nt, 1), 4)
+            out[name]["ntok"] = nt
     return out
 
 
@@ -344,6 +362,7 @@ def main():
     ap.add_argument("--mono-rel", type=float, default=0.02)
     ap.add_argument("--momentum", action="store_true", help="a learned per-pass over-relaxation gate (zero init)")
     ap.add_argument("--traces", help="train on self-distilled traces (looper.traces) instead of direct tasks")
+    ap.add_argument("--val-traces", type=int, default=0, help="hold out N traces from --traces for held-out CE depth_curve")
     ap.add_argument("--eval-direct", action="store_true", help="also run direct depth_curve when --traces is set")
     ap.add_argument("--source", default="v2", help="direct-answer items: tasks, v2 (pointer+machine_v2), rg, rg_chain, or +-joined")
     ap.add_argument("--control", action="store_true",
@@ -395,8 +414,18 @@ def main():
     base.eval()   # no dropout in the frozen model
     sr = tuple(int(x) for x in a.steps_range.split(","))
     if a.traces:
-        train = [json.loads(l) for l in open(a.traces)]
-        val = _load_direct_source(a.source, "val", a.val, sr) if a.eval_direct else []
+        all_tr = [json.loads(l) for l in open(a.traces)]
+        if a.val_traces > 0 and len(all_tr) > a.val_traces:
+            # Deterministic split independent of --seed so Control and Loop share exact same held-out val traces
+            split_rng = random.Random(2026)
+            idx = list(range(len(all_tr)))
+            split_rng.shuffle(idx)
+            val_set = set(idx[:a.val_traces])
+            val = [all_tr[i] for i in idx[:a.val_traces]]
+            train = [all_tr[i] for i in range(len(all_tr)) if i not in val_set]
+        else:
+            train = all_tr
+            val = _load_direct_source(a.source, "val", a.val, sr) if a.eval_direct else []
     else:
         train = _load_direct_source(a.source, "train", a.tasks, sr)
         val = _load_direct_source(a.source, "val", a.val, sr)
@@ -461,7 +490,7 @@ def main():
         probe_kw, probe_anchor, probe_m0 = lm.stem(probe_x)
 
     if val:
-        curve = depth_curve(lm, tok, val, dev, a.t_max, a.omega)
+        curve = depth_curve(lm, tok, val, dev, a.t_max, a.omega, max_len=a.max_len)
         print("step 0 depth curve:", json.dumps(curve), flush=True)
         log.write(json.dumps({"step": 0, "curve": curve}) + "\n"); log.flush()
 
@@ -656,7 +685,7 @@ def main():
         if step % 20 == 0 or "tel" in rec:
             print(json.dumps(rec), flush=True); log.flush()
         if val and (step % a.eval_every == 0 or step == a.steps):
-            curve = depth_curve(lm, tok, val, dev, a.t_max, a.omega)
+            curve = depth_curve(lm, tok, val, dev, a.t_max, a.omega, max_len=a.max_len)
             print(f"step {step} depth curve:", json.dumps(curve), flush=True)
             log.write(json.dumps({"step": step, "curve": curve}) + "\n"); log.flush()
         if step % a.ckpt_every == 0 or step == a.steps:
