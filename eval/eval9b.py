@@ -38,6 +38,7 @@ import json
 import multiprocessing as mp
 import os
 import pickle
+import signal
 import random
 import re
 import resource
@@ -662,46 +663,67 @@ def cmd_run(a):
                 mom = float(a.momentum)
 
             t0 = time.time()
-            # Group todo by sample index so batched HF generate uses clean seeds
+            preempted = [False]
+
+            def _on_sigterm(_sig, _frame):
+                if not preempted[0]:
+                    preempted[0] = True
+                    print("[PREEMPT] SIGTERM received; will flush current batch and exit cleanly", flush=True)
+
+            signal.signal(signal.SIGTERM, _on_sigterm)
+
+            # Group todo by sample index and flush every batch of a.par items so preemption loses at most 1 batch
             by_s = defaultdict(list)
             for i, p, s in todo:
                 by_s[s].append((i, p))
+            n_written = 0
             for s in sorted(by_s):
-                items_s = [p for _, p in by_s[s]]
-                gen_stats = {} if (a.exit_tau is not None or a.halt_thr is not None) else None
-                res = generate(
-                    lm, tok, items_s, mode=a.hf_mode, T=a.T,
-                    max_new=a.max_tokens, batch=a.par, temp=a.temp, top_p=a.top_p, top_k=a.top_k,
-                    seed=1000 * s, thinking=thinking, omega=omega, momentum=mom,
-                    exit_tau=a.exit_tau, halt_thr=a.halt_thr, stats=gen_stats,
-                    log=lambda m: print(f"[{a.set} s{s}] {m}", flush=True),
-                )
-                batch_mp = round(float(st.mean(gen_stats["exit"])), 3) if (gen_stats and gen_stats.get("exit")) else None
-                with open(a.out, "a") as f:
-                    for (_, p), r in zip(by_s[s], res):
-                        raw = r["text"]
-                        if thinking and think_end_str in raw:
-                            reasoning, content = raw.rsplit(think_end_str, 1)
-                        elif thinking:
-                            reasoning, content = raw, ""
-                        else:
-                            reasoning, content = "", raw
-                        rec = {
-                            "id": p["id"], "sample": s, "mode": a.mode,
-                            "finish": r["finish"], "tokens": r["tokens"], "think_tokens": r["think_tokens"],
-                            "wall_s": round(time.time() - t0, 1),
-                        }
-                        mp_val = r.get("mean_passes") if r.get("mean_passes") is not None else batch_mp
-                        if mp_val is not None:
-                            rec["mean_passes"] = round(float(mp_val), 3)
-                        if a.set == "gpqa":
-                            rec["pred_letter"] = extract_mcq_letter(content, reasoning, "ABCD")
-                        else:
-                            rec["content"] = content
-                            rec["reasoning"] = reasoning
-                        f.write(json.dumps(rec) + "\n")
-                if a.set == "gpqa":
-                    os.chmod(a.out, 0o600)
+                pairs_s = by_s[s]
+                for b0 in range(0, len(pairs_s), a.par):
+                    if preempted[0]:
+                        print(f"[PREEMPT] exiting cleanly after flushing {n_written}/{len(todo)} items", flush=True)
+                        sys.exit(143)
+                    chunk = pairs_s[b0:b0 + a.par]
+                    items_c = [p for _, p in chunk]
+                    gen_stats = {} if (a.exit_tau is not None or a.halt_thr is not None) else None
+                    res = generate(
+                        lm, tok, items_c, mode=a.hf_mode, T=a.T,
+                        max_new=a.max_tokens, batch=len(items_c), temp=a.temp, top_p=a.top_p, top_k=a.top_k,
+                        seed=1000 * s + chunk[0][0], thinking=thinking, omega=omega, momentum=mom,
+                        exit_tau=a.exit_tau, halt_thr=a.halt_thr, stats=gen_stats,
+                        log=lambda m, _b0=b0, _n=len(pairs_s): print(f"[{a.set} s{s} {_b0+len(items_c)}/{_n}] {m}", flush=True),
+                    )
+                    batch_mp = round(float(st.mean(gen_stats["exit"])), 3) if (gen_stats and gen_stats.get("exit")) else None
+                    with open(a.out, "a") as f:
+                        for (_, p), r in zip(chunk, res):
+                            raw = r["text"]
+                            if thinking and think_end_str in raw:
+                                reasoning, content = raw.rsplit(think_end_str, 1)
+                            elif thinking:
+                                reasoning, content = raw, ""
+                            else:
+                                reasoning, content = "", raw
+                            rec = {
+                                "id": p["id"], "sample": s, "mode": a.mode,
+                                "finish": r["finish"], "tokens": r["tokens"], "think_tokens": r["think_tokens"],
+                                "wall_s": round(time.time() - t0, 1),
+                            }
+                            mp_val = r.get("mean_passes") if r.get("mean_passes") is not None else batch_mp
+                            if mp_val is not None:
+                                rec["mean_passes"] = round(float(mp_val), 3)
+                            if a.set == "gpqa":
+                                rec["pred_letter"] = extract_mcq_letter(content, reasoning, "ABCD")
+                            else:
+                                rec["content"] = content
+                                rec["reasoning"] = reasoning
+                            f.write(json.dumps(rec) + "\n")
+                        f.flush()
+                    if a.set == "gpqa":
+                        os.chmod(a.out, 0o600)
+                    n_written += len(chunk)
+                if preempted[0]:
+                    print(f"[PREEMPT] exiting cleanly after flushing {n_written}/{len(todo)} items", flush=True)
+                    sys.exit(143)
 
     if not a.no_grade:
         cmd_grade(a)

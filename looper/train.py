@@ -13,7 +13,7 @@ A step:
   for gate/entry/mixer params vs LoRA params; optional `--no-lora` (Pure-Loop) or `--freeze-lora-steps N`
   (Staged-Loop); gate-opening telemetry logged every `--telemetry-every` steps.
 """
-import argparse, json, math, os, random, time
+import argparse, json, math, os, random, signal, sys, time
 
 import torch
 import torch.nn.functional as F
@@ -535,6 +535,14 @@ def main():
     ret_it = ret_batches(tok, T_.RETENTION_PROMPTS, min(a.batch, 4), min(a.max_len, 512), rng)
     t0 = time.time()
     lora_start = (a.freeze_lora_steps + 1) if (a.freeze_lora_steps > 0 and not a.control) else 1
+    preempted = [False]
+
+    def _on_sigterm(_sig, _frame):
+        if not preempted[0]:
+            preempted[0] = True
+            print("[PREEMPT] SIGTERM received; will save checkpoint at end of current step and exit cleanly", flush=True)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
 
     for step in range(start_step, a.steps + 1):
         if a.freeze_lora_steps > 0 and not a.control and step == lora_start and lm.has_lora:
@@ -754,7 +762,7 @@ def main():
                 lcurve = depth_curve(lm, tok, val_mix, dev, a.t_max, a.omega, batch=a.mix_batch, max_len=1024)
                 print(f"step {step} latent curve:", json.dumps(lcurve), flush=True)
                 log.write(json.dumps({"step": step, "latent_curve": lcurve}) + "\n"); log.flush()
-        if step % a.ckpt_every == 0 or step == a.steps:
+        if step % a.ckpt_every == 0 or step == a.steps or preempted[0]:
             lm.save(f"{a.out}/adapter-{step}.safetensors")
             tmp_st = f"{a.out}/train_state.pt.tmp"
             torch.save({
@@ -764,6 +772,10 @@ def main():
                 "torch_rng": torch.get_rng_state(),
             }, tmp_st)
             os.replace(tmp_st, state_path)
+            if preempted[0] and step < a.steps:
+                print(f"[PREEMPT] checkpoint saved at step {step}; exiting cleanly (143)", flush=True)
+                log.flush()
+                sys.exit(143)
     print(f"done in {time.time() - t0:.0f} s", flush=True)
 
 
