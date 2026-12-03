@@ -668,18 +668,20 @@ def cmd_run(a):
                 by_s[s].append((i, p))
             for s in sorted(by_s):
                 items_s = [p for _, p in by_s[s]]
+                gen_stats = {} if (a.exit_tau is not None or a.halt_thr is not None) else None
                 res = generate(
                     lm, tok, items_s, mode=a.hf_mode, T=a.T,
                     max_new=a.max_tokens, batch=a.par, temp=a.temp, top_p=a.top_p, top_k=a.top_k,
                     seed=1000 * s, thinking=thinking, omega=omega, momentum=mom,
-                    exit_tau=a.exit_tau, halt_thr=a.halt_thr,
+                    exit_tau=a.exit_tau, halt_thr=a.halt_thr, stats=gen_stats,
                     log=lambda m: print(f"[{a.set} s{s}] {m}", flush=True),
                 )
+                batch_mp = round(float(st.mean(gen_stats["exit"])), 3) if (gen_stats and gen_stats.get("exit")) else None
                 with open(a.out, "a") as f:
                     for (_, p), r in zip(by_s[s], res):
                         raw = r["text"]
-                        if thinking and "</think>" in raw:
-                            reasoning, content = raw.rsplit("</think>", 1)
+                        if thinking and think_end_str in raw:
+                            reasoning, content = raw.rsplit(think_end_str, 1)
                         elif thinking:
                             reasoning, content = raw, ""
                         else:
@@ -689,8 +691,9 @@ def cmd_run(a):
                             "finish": r["finish"], "tokens": r["tokens"], "think_tokens": r["think_tokens"],
                             "wall_s": round(time.time() - t0, 1),
                         }
-                        if r.get("mean_passes") is not None:
-                            rec["mean_passes"] = round(float(r["mean_passes"]), 3)
+                        mp_val = r.get("mean_passes") if r.get("mean_passes") is not None else batch_mp
+                        if mp_val is not None:
+                            rec["mean_passes"] = round(float(mp_val), 3)
                         if a.set == "gpqa":
                             rec["pred_letter"] = extract_mcq_letter(content, reasoning, "ABCD")
                         else:
