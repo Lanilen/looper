@@ -374,6 +374,8 @@ def main():
                     help="no loop: the same LoRA on the core (once) and the coda at depth 1, to separate fine-tuning from depth")
     ap.add_argument("--resume", action="store_true",
                     help="resume from {out}/train_state.pt + adapter-{step}.safetensors if present")
+    ap.add_argument("--skip-init-eval", action="store_true",
+                    help="skip step-0 baseline depth_curve eval when stock T1 is already known")
     a = ap.parse_args()
 
     if a.control and a.no_lora:
@@ -520,7 +522,7 @@ def main():
                 lm.set_lora_requires_grad(True)
             print(f"Resumed from step {resumed} ({ad_path}); continuing at step {start_step}/{a.steps}", flush=True)
 
-    if start_step == 1:
+    if start_step == 1 and not a.skip_init_eval:
         if val:
             curve = depth_curve(lm, tok, val, dev, a.t_max, a.omega, max_len=a.max_len)
             print("step 0 depth curve:", json.dumps(curve), flush=True)

@@ -23,7 +23,7 @@ bash ~/src/looper/bin/looper-env -m looper.train \
   --model "$MODEL_HF" \
   --traces "$TRACES_JSONL" --val-traces "$VAL_TRACES" \
   --mix-source "v3+rg_chain" --trace-frac 0.40 --mix-batch 8 --tasks 1500 --val 60 --steps-range "4,9" \
-  --out "\$CTRL_DIR" --control --resume $EXTRA_ARCH_FLAGS \
+  --out "\$CTRL_DIR" --control --resume --skip-init-eval $EXTRA_ARCH_FLAGS \
   --steps "$STEPS" --batch "$BATCH" --accum "$ACCUM" \
   --max-len "$MAX_LEN" --max-tokens "$MAX_TOKENS" \
   --lr "$LR_CTRL" --lora-lr "$LR_CTRL" \
