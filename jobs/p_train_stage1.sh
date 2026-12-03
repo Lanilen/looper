@@ -11,7 +11,7 @@ d=$(labjob_dir)
 labjob_code "looper" "$HOME/src/looper"
 
 cat > "$d/run.sh" << EOS
-set -uo pipefail
+set -euo pipefail
 d=\$1
 cd ~/src/looper
 . "$MODEL_CFG"
@@ -39,7 +39,7 @@ fi
 echo "\$(date '+%F %T') traces ready: \$(wc -l < "$TRACES_JSONL") lines"
 
 # 2. Unit test sanity check on granted ROCm GPU
-~/src/looper/bin/looper-env ~/venvs/loop/bin/python tests/test_model.py
+LOOPER_DEVICE=cuda ~/src/looper/bin/looper-env ~/venvs/loop/bin/python tests/test_model.py
 
 # 3. Matched No-Loop Control (T1L, converged LoRA LR, same 80 held-out val traces)
 CTRL_DIR="$RUNS_DIR/stage1_ctrl_t1l"
@@ -51,7 +51,7 @@ echo "\$(date '+%F %T') === Training Control T1L -> \$CTRL_DIR ==="
   --max-len "$MAX_LEN" --max-tokens "$MAX_TOKENS" \
   --lr "$LR_CTRL" --lora-lr "$LR_CTRL" \
   --lam-kl "$LAM_KL" --lam-stop "$LAM_STOP" --ret-frac "$RET_FRAC" \
-  --eval-every 200 --telemetry-every 50 --ckpt-every "$STEPS" --seed 42
+  --eval-every 200 --telemetry-every 50 --ckpt-every 300 --seed 42
 
 # 4. Anytime + NoRem + HaltingHead Loop
 LOOP_DIR="$RUNS_DIR/stage1_anytime_ee"
@@ -64,7 +64,7 @@ echo "\$(date '+%F %T') === Training Anytime+NoRem+HaltHead Loop -> \$LOOP_DIR =
   --max-len "$MAX_LEN" --max-tokens "$MAX_TOKENS" \
   --lr "$LR_GATE" --lora-lr "$LR_LORA" \
   --lam-kl "$LAM_KL" --lam-stop "$LAM_STOP" --ret-frac "$RET_FRAC" \
-  --eval-every 200 --telemetry-every 50 --ckpt-every "$STEPS" --seed 42
+  --eval-every 200 --telemetry-every 50 --ckpt-every 300 --seed 42
 
 # 5. Empirical settling-depth distribution audit (Geometric vs Shifted Poisson vs NegBin vs Gamma)
 echo "\$(date '+%F %T') === Empirical Settling-Depth Audit ==="
