@@ -43,28 +43,36 @@ LOOPER_DEVICE=cuda bash ~/src/looper/bin/looper-env tests/test_model.py
 
 # 3. Matched No-Loop Control (T1L, converged LoRA LR, same 80 held-out val traces)
 CTRL_DIR="$RUNS_DIR/stage1_ctrl_t1l"
-echo "\$(date '+%F %T') === Training Control T1L -> \$CTRL_DIR ==="
-bash ~/src/looper/bin/looper-env -m looper.train \
-  --model "$MODEL_HF" --traces "$TRACES_JSONL" --val-traces "$VAL_TRACES" \
-  --out "\$CTRL_DIR" --control $EXTRA_ARCH_FLAGS \
-  --steps "$STEPS" --batch "$BATCH" --accum "$ACCUM" \
-  --max-len "$MAX_LEN" --max-tokens "$MAX_TOKENS" \
-  --lr "$LR_CTRL" --lora-lr "$LR_CTRL" \
-  --lam-kl "$LAM_KL" --lam-stop "$LAM_STOP" --ret-frac "$RET_FRAC" \
-  --eval-every 200 --telemetry-every 50 --ckpt-every 300 --seed 42
+if [ -f "\$CTRL_DIR/adapter-$STEPS.safetensors" ]; then
+  echo "\$(date '+%F %T') === Skipping Control T1L (already finished: \$CTRL_DIR/adapter-$STEPS.safetensors) ==="
+else
+  echo "\$(date '+%F %T') === Training Control T1L -> \$CTRL_DIR ==="
+  bash ~/src/looper/bin/looper-env -m looper.train \
+    --model "$MODEL_HF" --traces "$TRACES_JSONL" --val-traces "$VAL_TRACES" \
+    --out "\$CTRL_DIR" --control --resume $EXTRA_ARCH_FLAGS \
+    --steps "$STEPS" --batch "$BATCH" --accum "$ACCUM" \
+    --max-len "$MAX_LEN" --max-tokens "$MAX_TOKENS" \
+    --lr "$LR_CTRL" --lora-lr "$LR_CTRL" \
+    --lam-kl "$LAM_KL" --lam-stop "$LAM_STOP" --ret-frac "$RET_FRAC" \
+    --eval-every 200 --telemetry-every 50 --ckpt-every 150 --seed 42
+fi
 
-# 4. Anytime + NoRem + HaltingHead Loop
+# 4. Anytime + NoRem + HaltingHead Loop (resumable every 100 steps)
 LOOP_DIR="$RUNS_DIR/stage1_anytime_ee"
-echo "\$(date '+%F %T') === Training Anytime+NoRem+HaltHead Loop -> \$LOOP_DIR ==="
-bash ~/src/looper/bin/looper-env -m looper.train \
-  --model "$MODEL_HF" --traces "$TRACES_JSONL" --val-traces "$VAL_TRACES" \
-  --out "\$LOOP_DIR" --t-max "$T_MAX" --depth-weights "$DEPTH_WEIGHTS" \
-  --anytime --no-rem --halt-head $EXTRA_ARCH_FLAGS \
-  --steps "$STEPS" --batch "$BATCH" --accum "$ACCUM" \
-  --max-len "$MAX_LEN" --max-tokens "$MAX_TOKENS" \
-  --lr "$LR_GATE" --lora-lr "$LR_LORA" \
-  --lam-kl "$LAM_KL" --lam-stop "$LAM_STOP" --ret-frac "$RET_FRAC" \
-  --eval-every 200 --telemetry-every 50 --ckpt-every 300 --seed 42
+if [ -f "\$LOOP_DIR/adapter-$STEPS.safetensors" ]; then
+  echo "\$(date '+%F %T') === Skipping Loop training (already finished: \$LOOP_DIR/adapter-$STEPS.safetensors) ==="
+else
+  echo "\$(date '+%F %T') === Training Anytime+NoRem+HaltHead Loop -> \$LOOP_DIR ==="
+  bash ~/src/looper/bin/looper-env -m looper.train \
+    --model "$MODEL_HF" --traces "$TRACES_JSONL" --val-traces "$VAL_TRACES" \
+    --out "\$LOOP_DIR" --t-max "$T_MAX" --depth-weights "$DEPTH_WEIGHTS" \
+    --anytime --no-rem --halt-head --resume $EXTRA_ARCH_FLAGS \
+    --steps "$STEPS" --batch "$BATCH" --accum "$ACCUM" \
+    --max-len "$MAX_LEN" --max-tokens "$MAX_TOKENS" \
+    --lr "$LR_GATE" --lora-lr "$LR_LORA" \
+    --lam-kl "$LAM_KL" --lam-stop "$LAM_STOP" --ret-frac "$RET_FRAC" \
+    --eval-every 100 --telemetry-every 50 --ckpt-every 100 --seed 42
+fi
 
 # 5. Empirical settling-depth distribution audit (Geometric vs Shifted Poisson vs NegBin vs Gamma)
 echo "\$(date '+%F %T') === Empirical Settling-Depth Audit ==="

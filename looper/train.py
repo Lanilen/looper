@@ -367,6 +367,8 @@ def main():
     ap.add_argument("--source", default="v2", help="direct-answer items: tasks, v2 (pointer+machine_v2), rg, rg_chain, or +-joined")
     ap.add_argument("--control", action="store_true",
                     help="no loop: the same LoRA on the core (once) and the coda at depth 1, to separate fine-tuning from depth")
+    ap.add_argument("--resume", action="store_true",
+                    help="resume from {out}/train_state.pt + adapter-{step}.safetensors if present")
     a = ap.parse_args()
 
     if a.control and a.no_lora:
@@ -488,7 +490,23 @@ def main():
     with torch.no_grad():
         probe_kw, probe_anchor, probe_m0 = lm.stem(probe_x)
 
-    if val:
+    start_step = 1
+    state_path = f"{a.out}/train_state.pt"
+    if a.resume and os.path.exists(state_path):
+        ck = torch.load(state_path, map_location="cpu", weights_only=False)
+        resumed = int(ck["step"])
+        ad_path = f"{a.out}/adapter-{resumed}.safetensors"
+        if os.path.exists(ad_path):
+            lm.load(ad_path)
+            opt.load_state_dict(ck["opt"])
+            rng.setstate(ck["rng"])
+            torch.set_rng_state(ck["torch_rng"])
+            start_step = resumed + 1
+            if a.freeze_lora_steps > 0 and not a.control and start_step > a.freeze_lora_steps and lm.has_lora:
+                lm.set_lora_requires_grad(True)
+            print(f"Resumed from step {resumed} ({ad_path}); continuing at step {start_step}/{a.steps}", flush=True)
+
+    if val and start_step == 1:
         curve = depth_curve(lm, tok, val, dev, a.t_max, a.omega, max_len=a.max_len)
         print("step 0 depth curve:", json.dumps(curve), flush=True)
         log.write(json.dumps({"step": 0, "curve": curve}) + "\n"); log.flush()
@@ -498,7 +516,7 @@ def main():
     t0 = time.time()
     lora_start = (a.freeze_lora_steps + 1) if (a.freeze_lora_steps > 0 and not a.control) else 1
 
-    for step in range(1, a.steps + 1):
+    for step in range(start_step, a.steps + 1):
         if a.freeze_lora_steps > 0 and not a.control and step == lora_start and lm.has_lora:
             lm.set_lora_requires_grad(True)
             print(f"step {step}: unfroze LoRA parameters", flush=True)
@@ -689,6 +707,14 @@ def main():
             log.write(json.dumps({"step": step, "curve": curve}) + "\n"); log.flush()
         if step % a.ckpt_every == 0 or step == a.steps:
             lm.save(f"{a.out}/adapter-{step}.safetensors")
+            tmp_st = f"{a.out}/train_state.pt.tmp"
+            torch.save({
+                "step": step,
+                "opt": opt.state_dict(),
+                "rng": rng.getstate(),
+                "torch_rng": torch.get_rng_state(),
+            }, tmp_st)
+            os.replace(tmp_st, state_path)
     print(f"done in {time.time() - t0:.0f} s", flush=True)
 
 
