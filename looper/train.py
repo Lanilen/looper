@@ -129,7 +129,7 @@ def kl_topk(t_v, t_i, s_logits, stop_token_id=None, t_stop_lp=None, lam_stop=0.0
     return kl
 
 
-CHUNK = 512   # positions a chunk: logits over the 248k vocabulary are ~0.5 GB a chunk in fp32
+CHUNK = 256   # positions a chunk: logits over the 248k vocabulary are ~0.25 GB a chunk in fp32
 
 
 def chunked_supervised_losses(lm, h_ans, tg_ans, kl_in_ans, t_v, t_i,
@@ -539,6 +539,8 @@ def main():
     for step in range(start_step, a.steps + 1):
         if a.freeze_lora_steps > 0 and not a.control and step == lora_start and lm.has_lora:
             lm.set_lora_requires_grad(True)
+            if dev == "cuda":
+                torch.cuda.empty_cache()
             print(f"step {step}: unfroze LoRA parameters", flush=True)
 
         f_gate = _lr_mult(step, a.steps, 1)
@@ -632,13 +634,24 @@ def main():
                         stop_token_id=stop_token_id, t_stop_lp=t_stop_lp, lam_stop=a.lam_stop,
                     )
                     loss = ce + sup_kl_w * kl
+                    (loss * share).backward()
+                    stats["ce"] += ce.item() * share
+                    stats["kl"] += kl.item() * share
+                    sup_weight_sum += share
+                    del s_norm, ce, kl, kw, anchor, m0, loss
                 elif a.anytime:
+                    # Two-stage exact backward: run coda+lm_head backward one pass at a time so only ONE
+                    # coda autograd graph is ever alive in VRAM (saves ~4-5 GiB at L=4096, T=4 on 9B),
+                    # then propagate exact accumulated dL/d(ms[1:]) through lm.passes in one call.
                     ms = lm.passes(kw, anchor, m0, T, ckpt=True)
-                    loss, prev, ces = 0.0, ce0, []
+                    prev, ces = ce0, []
                     need_halt = (lm.halt is not None and T >= 3 and a.lam_halt > 0.0)
                     tok_ces, tok_preds = [], []
+                    ms_grads = []
+                    ce_val = kl_val = 0.0
                     for p_ in range(1, T):
-                        s_norm, _ = lm.coda(kw, ms[p_], lora=True, ckpt=True)
+                        mp_leaf = ms[p_].detach().requires_grad_(True)
+                        s_norm, _ = lm.coda(kw, mp_leaf, lora=True, ckpt=True)
                         res = chunked_supervised_losses(
                             lm, s_norm[ce_mask], tg_ans, kl_in_ans if need_kl else None, t_v, t_i,
                             stop_token_id=stop_token_id, t_stop_lp=t_stop_lp, lam_stop=a.lam_stop,
@@ -649,11 +662,15 @@ def main():
                             tok_ces.append(cv); tok_preds.append(pv)
                         else:
                             ce_p, kl_p = res
-                        loss = loss + (ce_p + sup_kl_w * kl_p) / (T - 1)
+                        loss_p = (ce_p + sup_kl_w * kl_p) / (T - 1)
                         # Detach `prev` so hinge improves pass p_ instead of pushing earlier pass p_-1 upward!
-                        loss = loss + a.lam_mono * F.relu(ce_p - (1.0 - a.mono_rel) * prev.detach())
+                        loss_p = loss_p + a.lam_mono * F.relu(ce_p - (1.0 - a.mono_rel) * prev.detach())
+                        (loss_p * share).backward()
+                        ms_grads.append(mp_leaf.grad)
                         prev = ce_p.detach()
-                        ces.append(round(ce_p.item(), 4))
+                        ce_val, kl_val = ce_p.item(), kl_p.item()
+                        ces.append(round(ce_val, 4))
+                        del s_norm, ce_p, kl_p, loss_p, mp_leaf
                     if need_halt:
                         # Detached self-supervised halting head: predict whether pass p_ already settled to final pass
                         ce_fin, pr_fin = tok_ces[-1], tok_preds[-1]
@@ -663,12 +680,16 @@ def main():
                             pi = min(p_ - 1, cfg.slots - 1)
                             h_lg = lm.halt(ms[p_].detach(), ms[p_ - 1].detach(), pi)[ce_mask]
                             h_loss = h_loss + F.binary_cross_entropy_with_logits(h_lg, y_exit) / (T - 2)
-                        loss = loss + a.lam_halt * h_loss
+                        (a.lam_halt * h_loss * share).backward()
                         stats["halt"] += h_loss.item() * share
                         halt_weight_sum += share
+                        del h_loss
+                    torch.autograd.backward(ms[1:], ms_grads)
                     stats.setdefault("ce_d", []).append([round(ce0.item(), 4)] + ces)
-                    ce, kl = ce_p, kl_p
-                    del ms
+                    stats["ce"] += ce_val * share
+                    stats["kl"] += kl_val * share
+                    sup_weight_sum += share
+                    del ms, ms_grads, kw, anchor, m0
                 else:
                     ms = lm.passes(kw, anchor, m0, T, ckpt=True)
                     s_norm, _ = lm.coda(kw, ms[-1], lora=True, ckpt=True)
@@ -678,11 +699,11 @@ def main():
                         stop_token_id=stop_token_id, t_stop_lp=t_stop_lp, lam_stop=a.lam_stop,
                     )
                     loss = ce + sup_kl_w * kl
-                (loss * share).backward()
-                stats["ce"] += ce.item() * share
-                stats["kl"] += kl.item() * share
-                sup_weight_sum += share
-                del s_norm, ce, kl, kw, anchor, m0, loss
+                    (loss * share).backward()
+                    stats["ce"] += ce.item() * share
+                    stats["kl"] += kl.item() * share
+                    sup_weight_sum += share
+                    del s_norm, ce, kl, kw, anchor, m0, loss
 
         if a.no_separate_clip:
             active = [p for p in params.values() if p.requires_grad and p.grad is not None]
