@@ -118,8 +118,69 @@ def machine_v2(rng, steps):
             f"only.\n\n" + "\n".join(lines)), str(regs["r0"])
 
 
+def py_trace(rng, steps):
+    """Multi-step Python state tracing (loops, conditionals, list aliasing, dicts, modulo; MIT latent_tasks style)."""
+    import io
+    a = rng.randint(1, 9)
+    b = [rng.randint(0, 5) for _ in range(3)]
+    d = {rng.choice("xyz"): rng.randint(0, 5) for _ in range(2)}
+    lines = [f"a = {a}", f"b = {b}", f"d = {d}"]
+    kinds = ["for", "if", "append", "dict", "alias", "while", "mod"]
+    for _ in range(max(2, steps)):
+        kind = rng.choice(kinds)
+        if kind == "for":
+            k = rng.randint(2, 4)
+            step = rng.randint(1, 3)
+            body = rng.choice(["a = a + i", f"a = a + i * {step}", "b.append(a + i)", "a = a - i"])
+            lines.append(f"for i in range({k}):")
+            lines.append(f"    {body}")
+        elif kind == "if":
+            c = rng.randint(1, 5)
+            lines.append(f"if a % {c} == 0:")
+            lines.append(f"    a = a + {rng.randint(1, 4)}")
+            lines.append("else:")
+            lines.append(f"    a = a - {rng.randint(1, 3)}")
+        elif kind == "append":
+            lines.append(f"b.append(a + {rng.randint(0, 4)})")
+        elif kind == "dict":
+            key = rng.choice("xyz")
+            lines.append(f"d['{key}'] = d.get('{key}', 0) + a")
+        elif kind == "alias":
+            lines.append("c = b")
+            lines.append(f"c.append({rng.randint(0, 9)})")
+            lines.append(f"b[0] = b[0] + {rng.randint(1, 3)}")
+        elif kind == "while":
+            lines.append("j = 0")
+            lines.append("while j < 3:")
+            lines.append("    a = a + j")
+            lines.append("    j = j + 1")
+        else:
+            m = rng.choice([5, 7, 9, 11])
+            lines.append(f"a = (a * {rng.randint(2, 4)} + {rng.randint(1, 5)}) % {m}")
+    expr = rng.choice([
+        "a + len(b)",
+        "a + sum(b)",
+        "a + d.get('x', 0) + d.get('y', 0) + d.get('z', 0)",
+        "sum(b) + len(d)",
+        "a + b[0] + b[-1]",
+    ])
+    lines.append(f"print({expr})")
+    code = "\n".join(lines)
+    buf = io.StringIO()
+    exec(code, {"__builtins__": {"range": range, "len": len, "sum": sum},
+                "print": lambda *x: buf.write(" ".join(map(str, x)))})
+    ans = buf.getvalue().strip()
+    prompt = (
+        "Trace the Python code exactly and give the printed output.\n"
+        "```python\n" + code + "\n```\n"
+        "Answer with the number only."
+    )
+    return prompt, ans
+
+
 GENS = {"trace": trace, "path": path, "machine": machine}
 GENS_V2 = {"pointer": pointer, "machine_v2": machine_v2}
+GENS_V3 = {"pointer": pointer, "machine_v2": machine_v2, "py_trace": py_trace}
 
 # Upstream jasontitus/loopedqwen general retention prompts (for KL-only retention batches)
 RETENTION_PROMPTS = [
@@ -180,6 +241,10 @@ def build(n_per_task, seed, steps=(3, 10), gens=None):
 
 def build_v2(n_per_task, seed, steps=(3, 8)):
     return build(n_per_task, seed, steps=steps, gens=GENS_V2)
+
+
+def build_v3(n_per_task, seed, steps=(4, 9)):
+    return build(n_per_task, seed, steps=steps, gens=GENS_V3)
 
 
 SPLITS = {"train": 0, "val": 1_000_000, "test": 2_000_000}

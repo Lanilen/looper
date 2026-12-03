@@ -291,10 +291,12 @@ def _load_direct_source(source, split, n, sr):
         return T_.build(n, T_.SPLITS[split], sr)
     if source == "v2":
         return T_.build_v2(n, T_.SPLITS[split], sr)
+    if source == "v3":
+        return T_.build_v3(n, T_.SPLITS[split], sr)
     from looper import bench
     items = []
     for part in source.split("+"):
-        if part in ("rg", "rg_chain", "v2"):
+        if part in ("rg", "rg_chain", "v2", "v3"):
             items += bench.load(f"{part}:{split}", n)
         else:
             items += bench.load(part, n)
@@ -363,8 +365,11 @@ def main():
     ap.add_argument("--momentum", action="store_true", help="a learned per-pass over-relaxation gate (zero init)")
     ap.add_argument("--traces", help="train on self-distilled traces (looper.traces) instead of direct tasks")
     ap.add_argument("--val-traces", type=int, default=0, help="hold out N traces from --traces for held-out CE depth_curve")
+    ap.add_argument("--mix-source", default="", help="optional direct latent source to mix with --traces (e.g. v3+rg_chain, matching upstream Stage 1)")
+    ap.add_argument("--trace-frac", type=float, default=0.40, help="share of supervised microbatches from --traces when --mix-source is set")
+    ap.add_argument("--mix-batch", type=int, default=8, help="microbatch size for short direct latent items in --mix-source")
     ap.add_argument("--eval-direct", action="store_true", help="also run direct depth_curve when --traces is set")
-    ap.add_argument("--source", default="v2", help="direct-answer items: tasks, v2 (pointer+machine_v2), rg, rg_chain, or +-joined")
+    ap.add_argument("--source", default="v2", help="direct-answer items: tasks, v2, v3 (pointer+machine_v2+py_trace), rg, rg_chain, or +-joined")
     ap.add_argument("--control", action="store_true",
                     help="no loop: the same LoRA on the core (once) and the coda at depth 1, to separate fine-tuning from depth")
     ap.add_argument("--resume", action="store_true",
@@ -418,6 +423,7 @@ def main():
     lm.train()
     base.eval()   # no dropout in the frozen model
     sr = tuple(int(x) for x in a.steps_range.split(","))
+    mix_train, val_mix = [], []
     if a.traces:
         all_tr = [json.loads(l) for l in open(a.traces)]
         if a.val_traces > 0 and len(all_tr) > a.val_traces:
@@ -431,6 +437,9 @@ def main():
         else:
             train = all_tr
             val = _load_direct_source(a.source, "val", a.val, sr) if a.eval_direct else []
+        if a.mix_source:
+            mix_train = _load_direct_source(a.mix_source, "train", a.tasks, sr)
+            val_mix = _load_direct_source(a.mix_source, "val", a.val, sr)
     else:
         train = _load_direct_source(a.source, "train", a.tasks, sr)
         val = _load_direct_source(a.source, "val", a.val, sr)
@@ -482,10 +491,15 @@ def main():
     print(f"core [{cfg.core_start}, {cfg.core_end}), coda_lora {cfg.coda_lora_layers}, t_max {cfg.t_max}, "
           f"ranks (lora={cfg.lora_rank}, entry={cfg.entry_rank}, mix={cfg.mixer_rank}), "
           f"adapter {meta['adapter_params']/1e6:.2f}M (gate {meta['gate_params']/1e6:.2f}M, lora {meta['lora_params']/1e6:.2f}M), "
-          f"{len(train)} train items", flush=True)
+          f"{len(train)} train items" + (f" + {len(mix_train)} latent items (trace_frac={a.trace_frac})" if mix_train else ""), flush=True)
 
     pad = tok.pad_token_id or 0
-    probe_items = (val[:4] if val else train[:4])
+    if val_mix and val:
+        probe_items = val_mix[:2] + val[:2]
+    elif val_mix:
+        probe_items = val_mix[:4]
+    else:
+        probe_items = (val[:4] if val else train[:4])
     probe_x, _, _ = collate([encode(tok, it, min(a.max_len, 1024)) for it in probe_items], pad, dev, a.kl_window)
     with torch.no_grad():
         probe_kw, probe_anchor, probe_m0 = lm.stem(probe_x)
@@ -506,12 +520,18 @@ def main():
                 lm.set_lora_requires_grad(True)
             print(f"Resumed from step {resumed} ({ad_path}); continuing at step {start_step}/{a.steps}", flush=True)
 
-    if val and start_step == 1:
-        curve = depth_curve(lm, tok, val, dev, a.t_max, a.omega, max_len=a.max_len)
-        print("step 0 depth curve:", json.dumps(curve), flush=True)
-        log.write(json.dumps({"step": 0, "curve": curve}) + "\n"); log.flush()
+    if start_step == 1:
+        if val:
+            curve = depth_curve(lm, tok, val, dev, a.t_max, a.omega, max_len=a.max_len)
+            print("step 0 depth curve:", json.dumps(curve), flush=True)
+            log.write(json.dumps({"step": 0, "curve": curve}) + "\n"); log.flush()
+        if val_mix:
+            lcurve = depth_curve(lm, tok, val_mix, dev, a.t_max, a.omega, batch=a.mix_batch, max_len=1024)
+            print("step 0 latent curve:", json.dumps(lcurve), flush=True)
+            log.write(json.dumps({"step": 0, "latent_curve": lcurve}) + "\n"); log.flush()
 
     it = batches(tok, train, a.batch, a.max_len, rng)
+    mix_it = batches(tok, mix_train, a.mix_batch, min(a.max_len, 1024), rng) if mix_train else None
     ret_it = ret_batches(tok, T_.RETENTION_PROMPTS, min(a.batch, 4), min(a.max_len, 512), rng)
     t0 = time.time()
     lora_start = (a.freeze_lora_steps + 1) if (a.freeze_lora_steps > 0 and not a.control) else 1
@@ -565,7 +585,10 @@ def main():
                 del s_norm, rkl, kw, anchor, m0, loss
                 continue
 
-            batch = next(it)
+            if mix_it is not None and rng.random() >= a.trace_frac:
+                batch = next(mix_it)
+            else:
+                batch = next(it)
             for sub in split_tokens(batch, a.max_tokens):
                 share = len(sub) / len(batch) / a.accum
                 x, tgt, kl_mask = collate(sub, pad, dev, a.kl_window)
@@ -701,10 +724,15 @@ def main():
         log.write(json.dumps(rec) + "\n")
         if step % 20 == 0 or "tel" in rec:
             print(json.dumps(rec), flush=True); log.flush()
-        if val and (step % a.eval_every == 0 or step == a.steps):
-            curve = depth_curve(lm, tok, val, dev, a.t_max, a.omega, max_len=a.max_len)
-            print(f"step {step} depth curve:", json.dumps(curve), flush=True)
-            log.write(json.dumps({"step": step, "curve": curve}) + "\n"); log.flush()
+        if (val or val_mix) and (step % a.eval_every == 0 or step == a.steps):
+            if val:
+                curve = depth_curve(lm, tok, val, dev, a.t_max, a.omega, max_len=a.max_len)
+                print(f"step {step} depth curve:", json.dumps(curve), flush=True)
+                log.write(json.dumps({"step": step, "curve": curve}) + "\n"); log.flush()
+            if val_mix:
+                lcurve = depth_curve(lm, tok, val_mix, dev, a.t_max, a.omega, batch=a.mix_batch, max_len=1024)
+                print(f"step {step} latent curve:", json.dumps(lcurve), flush=True)
+                log.write(json.dumps({"step": step, "latent_curve": lcurve}) + "\n"); log.flush()
         if step % a.ckpt_every == 0 or step == a.steps:
             lm.save(f"{a.out}/adapter-{step}.safetensors")
             tmp_st = f"{a.out}/train_state.pt.tmp"

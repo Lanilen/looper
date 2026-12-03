@@ -97,6 +97,11 @@ def load(source, n=0, levels=(1, 2, 3)):
         split = source.split(":")[1]
         per = n or 1000
         return [{**it, "source": "rg"} for it in T_.build_v2(per, T_.SPLITS[split], steps=(3, 8))]
+    elif source.startswith("v3:"):
+        from looper import tasks as T_
+        split = source.split(":")[1]
+        per = n or 1000
+        return [{**it, "source": "rg"} for it in T_.build_v3(per, T_.SPLITS[split], steps=(4, 9))]
     elif source.startswith("rg:"):
         import reasoning_gym as rg
         split = source.split(":")[1]
