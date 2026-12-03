@@ -39,12 +39,12 @@ fi
 echo "\$(date '+%F %T') traces ready: \$(wc -l < "$TRACES_JSONL") lines"
 
 # 2. Unit test sanity check on granted ROCm GPU
-LOOPER_DEVICE=cuda ~/src/looper/bin/looper-env ~/venvs/loop/bin/python tests/test_model.py
+LOOPER_DEVICE=cuda bash ~/src/looper/bin/looper-env tests/test_model.py
 
 # 3. Matched No-Loop Control (T1L, converged LoRA LR, same 80 held-out val traces)
 CTRL_DIR="$RUNS_DIR/stage1_ctrl_t1l"
 echo "\$(date '+%F %T') === Training Control T1L -> \$CTRL_DIR ==="
-~/src/looper/bin/looper-env ~/venvs/loop/bin/python -m looper.train \
+bash ~/src/looper/bin/looper-env -m looper.train \
   --model "$MODEL_HF" --traces "$TRACES_JSONL" --val-traces "$VAL_TRACES" \
   --out "\$CTRL_DIR" --control $EXTRA_ARCH_FLAGS \
   --steps "$STEPS" --batch "$BATCH" --accum "$ACCUM" \
@@ -56,7 +56,7 @@ echo "\$(date '+%F %T') === Training Control T1L -> \$CTRL_DIR ==="
 # 4. Anytime + NoRem + HaltingHead Loop
 LOOP_DIR="$RUNS_DIR/stage1_anytime_ee"
 echo "\$(date '+%F %T') === Training Anytime+NoRem+HaltHead Loop -> \$LOOP_DIR ==="
-~/src/looper/bin/looper-env ~/venvs/loop/bin/python -m looper.train \
+bash ~/src/looper/bin/looper-env -m looper.train \
   --model "$MODEL_HF" --traces "$TRACES_JSONL" --val-traces "$VAL_TRACES" \
   --out "\$LOOP_DIR" --t-max "$T_MAX" --depth-weights "$DEPTH_WEIGHTS" \
   --anytime --no-rem --halt-head $EXTRA_ARCH_FLAGS \
@@ -68,7 +68,7 @@ echo "\$(date '+%F %T') === Training Anytime+NoRem+HaltHead Loop -> \$LOOP_DIR =
 
 # 5. Empirical settling-depth distribution audit (Geometric vs Shifted Poisson vs NegBin vs Gamma)
 echo "\$(date '+%F %T') === Empirical Settling-Depth Audit ==="
-~/src/looper/bin/looper-env ~/venvs/loop/bin/python -m looper.evalsettle \
+bash ~/src/looper/bin/looper-env -m looper.evalsettle \
   --model "$MODEL_HF" --adapter "\$LOOP_DIR/adapter-$STEPS.safetensors" \
   --traces "$TRACES_JSONL" --val-traces "$VAL_TRACES" \
   --t-max "$T_MAX" --max-len "$MAX_LEN" --eps "0.05,0.02,0.10" \
