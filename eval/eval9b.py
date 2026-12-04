@@ -103,10 +103,11 @@ def load_benchmark(set_: str, eval_root: str, gpqa_path: str, mode: str, mmlu_sl
             "answer": int(str(r["answer"]).strip()),
         } for r in rows]
 
-    if set_ == "aime25":
-        rows = pq.read_table(f"{eval_root}/aime_2025/data/train-00000-of-00001.parquet").to_pylist()
+    if set_ in ("aime25", "aime26"):
+        yr = "2025" if set_ == "aime25" else "2026"
+        rows = pq.read_table(f"{eval_root}/aime_{yr}/data/train-00000-of-00001.parquet").to_pylist()
         return [{
-            "id": f"aime25-{r['problem_idx']}",
+            "id": f"{set_}-{r['problem_idx']}",
             "messages": [{"role": "user", "content": mtmpl.format(problem=r["problem"])}],
             "answer": int(str(r["answer"]).strip()),
         } for r in rows]
@@ -426,7 +427,7 @@ def grade_one_task(args: tuple[str, dict, dict]) -> tuple[bool, str]:
     content = rec.get("content") or ""
     reasoning = rec.get("reasoning") or ""
 
-    if set_ in ("aime24", "aime25"):
+    if set_ in ("aime24", "aime25", "aime26"):
         got = aime_int(extract_boxed(content))
         if got is None:
             got = aime_int(extract_boxed(reasoning))
@@ -783,7 +784,7 @@ def main():
     ap.add_argument("cmd", choices=["run", "grade", "summary"])
     ap.add_argument("files", nargs="*")
     ap.add_argument("--set", choices=[
-        "aime24", "aime25", "math500", "gsm8k", "lcb",
+        "aime24", "aime25", "aime26", "math500", "gsm8k", "lcb",
         "humanevalp", "mbppp", "humanevalfix", "mmlu_pro", "gpqa",
     ])
     ap.add_argument("--eval-root", default="/mnt/md0/evals")
