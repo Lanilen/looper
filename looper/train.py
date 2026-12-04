@@ -691,6 +691,8 @@ def main():
                     # Two-stage exact backward: run coda+lm_head backward one pass at a time so only ONE
                     # coda autograd graph is ever alive in VRAM (saves ~4-5 GiB at L=4096, T=4 on 9B),
                     # then propagate exact accumulated dL/d(ms[1:]) through lm.passes in one call.
+                    if dev == "cuda" and x.shape[1] >= 2048 and torch.cuda.memory_reserved() > 28 * 2**30:
+                        torch.cuda.empty_cache()
                     ms = lm.passes(kw, anchor, m0, T, ckpt=True)
                     prev, ces = ce0, []
                     need_halt = (lm.halt is not None and T >= 3 and a.lam_halt > 0.0)
@@ -700,6 +702,8 @@ def main():
                     ms_grads = []
                     ce_val = kl_val = 0.0
                     for p_ in range(1, T):
+                        if dev == "cuda" and torch.cuda.memory_reserved() > 29 * 2**30:
+                            torch.cuda.empty_cache()
                         mp_leaf = ms[p_].detach().requires_grad_(True)
                         s_norm, _ = lm.coda(kw, mp_leaf, lora=True, ckpt=True)
                         res = chunked_supervised_losses(

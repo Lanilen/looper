@@ -37,7 +37,7 @@ bash ~/src/looper/bin/looper-env -m looper.train \
   --max-len "$MAX_LEN" --max-tokens "$MAX_TOKENS" \
   --lr 1e-4 --lora-lr 1e-5 \
   --lam-kl 0.12 --lam-stop "$LAM_STOP" --ret-frac "$RET_FRAC" \
-  --eval-every 100 --telemetry-every 25 --ckpt-every 100 --seed 101
+  --eval-every 100 --telemetry-every 25 --ckpt-every 50 --seed 101
 
 BEST="\$OUT_DIR/adapter-best.safetensors"
 if [ ! -f "\$BEST" ]; then
