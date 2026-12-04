@@ -59,6 +59,61 @@ Reasoning Gym, 1,500 steps on 6,000 items, 300 test items a task; teacher-forced
 
 Extra passes beat the loop's own single pass on long sums, but the control matches or beats the loop everywhere.
 
+## Qwen3.5-9B Stage 1 Looped Results (2026-12-04, `1920X + R9700`)
+
+### Architecture & Training (`stage1_mixed_staged_ee`, 600 steps, BF16)
+- Core `[12, 20)` (8 layers = 2 full GDN+Attn macro-blocks), aligned `coda_lora=4`, `--scale-ranks` (`lora=12, entry=96, mix=96`, 17.27M adapter params), `--anytime --no-rem --halt-head`, `--freeze-lora-steps 150`, `lr=3e-4 / lora_lr=2e-5`, exact two-stage backward (`28.41 GiB` peak VRAM).
+- **Curriculum:** 60% direct latent tasks (`v3+rg_chain`: `chain_sum`, `machine_v2`, `pointer`, `py_trace`) + 40% verified benchmark-disjoint on-policy 9B traces (`traces9b.jsonl`, 1,913 `<4K`-token traces; 0 overlaps across 15,810 indexed eval items) + 25% KL retention (`lam_kl=0.10, lam_stop=0.50`).
+- **Matched Control `T1L_mixed` (`stage1_ctrl_t1l_mixed`, 600 steps):** Identical 60/40 data mix and LoRA capacity, depth-1 LoRA only (`lr=1e-4`).
+
+| Model | Held-out 80-Trace CE (`130,564` tok) | Held-out Latent `v3+rg_chain` (`n=240`) | `lora_logit_share` |
+|---|---:|---:|---:|
+| Stock `T1` | 0.2117 | 12.9% (CE 1.190) | — |
+| Matched Control `T1L_mixed` | **0.1893** | 32.5% (CE 0.744) | 101.5% (pure LoRA) |
+| **Mixed Staged-Loop `T4`** | 0.1925 | **33.3%** (CE 0.751) | **10.8%** (89.2% pure recurrence) |
+
+### Empirical Settling-Depth Audit (`settle_audit.json`, `130,564` held-out 9B trace tokens)
+- Self-supervised `HaltingHead` AUROC: **`0.7937`** at `T=2`, **`0.7475`** at `T=3`.
+- **`discretized_gamma` wins by BIC on every stratum** at `ε=0.05` and `ε=0.10` (and 7/8 strata at `ε=0.02`):
+  - **All tokens (`ε=0.05`):** PMF `[76.8% T1, 21.2% T2, 1.2% T3, 0.9% T>=4]`, mean oracle depth **`1.261`**; `discretized_gamma(k=1.80, θ=0.39)` BIC `165,222` vs `neg_binomial` `165,610`, `shifted_poisson` `165,669`, `geometric` `167,408` (**−2,186 BIC**).
+  - **High-entropy decision tokens (`H >= 1.0`, `n=16,493`, `ε=0.05`):** Clear **interior mode at `T=2`**: `[27.1% T1, 61.6% T2, 6.5% T3, 4.8% T>=4]`; `discretized_gamma(k=4.89, θ=0.29)` beats `geometric` by **−8,331 BIC** (`33,785` vs `42,116`). At `ε=0.02`, `24.3%` need `T>=3` and `11.8%` remain unsettled at `T=4`.
+  - **Low-entropy boilerplate (`H < 1.0`, `n=114,071`, `ε=0.05`):** `84.0%` already settled at `T=1`, `99.3%` by `T=2`.
+
+### Greedy Think-Mode Reasoning (`temp=0`, zero sampling noise, PyTorch BF16)
+
+#### `GSM8K-48` Think (2,048-token cap)
+| Arm | Passed | Mean Tok | Think Tok | Med Tok | Cap-Outs | Mean Passes |
+|---|---:|---:|---:|---:|---:|---:|
+| `stock_T1` | 29/48 (60.4%) | 1,684 | 1,555 | 2,003 | 24 | 1.00 |
+| `ctrl_T1L_mixed` (matched data) | 29/48 (60.4%, +0.0 pp) | 1,638 | 1,486 | 1,840 | 22 | 1.00 |
+| `loop_T4` (`ω=0`) | 30/48 (62.5%, +2.1 pp) | 1,566 | 1,396 | 1,648 | 20 | 4.00 |
+| `loop_T4 + halt098 + ω 0,0.05,0.15` | 29/48 (60.4%, +0.0 pp) | 1,657 | 1,493 | 2,048 | 25 | 2.86 |
+| `loop_T4 + step:0.20:0.05` | 31/48 (64.6%, +4.2 pp) | 1,578 | 1,416 | **1,582 (−21.0%)** | **19** | 4.00 |
+| `loop_T4 + dbl_w` (`0.01,0.02,0.04`+`0.08`) | 33/48 (68.8%, +8.4 pp) | 1,584 | 1,412 | 1,614 (−19.4%) | **19** | 4.00 |
+| `loop_T4 + LoopCD (ω=0.15)` | 34/48 (70.8%, +10.4 pp) | 1,596 | 1,428 | 1,686 (−15.8%) | 21 | 4.00 |
+| **`loop_T4 + halt098 + LoopCD (ω=0.15)`** | **36/48 (75.0%, +14.6 pp)** | **1,584** | **1,420 (−8.7%)** | **1,629 (−18.7%)** | **19** | **2.84 (−29%)** |
+
+#### `MATH-500-32` Think (4,096-token cap)
+| Arm | Passed | Mean Tok | Think Tok | Solved Mean | Cap-Outs | Mean Passes |
+|---|---:|---:|---:|---:|---:|---:|
+| `stock_T1` | 13/32 (40.6%) | 3,590 | 3,473 | 2,850 | 24 | 1.00 |
+| `ctrl_T1L_mixed` (matched data) | 13/32 (40.6%, +0.0 pp) | 3,422 | 3,287 | 2,438 | 22 | 1.00 |
+| `loop_T4 + LoopCD (ω=0.15)` | 16/32 (50.0%, +9.4 pp) | 3,329 | 3,151 (−9.3%) | 2,563 | 21 | 4.00 |
+| **`loop_T4 + halt098 + LoopCD (ω=0.15)`** | **17/32 (53.1%, +12.5 pp)** | **3,202** | **2,954 (−15.0%)** | **2,413** | **17 (−7)** | **3.02 (−24.5%)** |
+
+#### Coding sanity checks (`HumanEvalFix`)
+- **`HumanEvalFix Direct` (164 items, `temp=0.6`, 1 sample):** `stock_T1` `90/164 (54.9%, 135 tok)`, `ctrl_T1L` `87/164 (53.0%, 142 tok)`, `loop_T2` `86/164 (52.4%, 123 tok)`, `loop_T3` `87/164 (53.0%, 119 tok)`, `loop_T4` `89/164 (54.3%, 125 tok)`, `loop_T4_halt050` `92/164 (56.1%, 125 tok, passes 2.00 — uncalibrated threshold 0.50 exits all tokens at T=2)`.
+- **`HumanEvalFix-32` Think (`temp=0`, 3072 cap, short/near-saturated slice):** `stock_T1` `27/32 (84.4%, 602 tok)`, `ctrl_T1L_mixed` `28/32 (87.5%, 455 tok)`, `loop_T4 + ω=0.15` `27/32 (84.4%, 626 tok, 4.00 passes)`, `loop_T4 + halt098 + ω=0.15` `27/32 (84.4%, 593 tok, 3.04 passes)`.
+
+### Expanded Stock `Qwen3.5-9B-UD-Q4_K_XL` Baselines (`1920X + R9700`, `temp=0.6 / top-p 0.95 / top-k 20`)
+- `AIME 2025 ×4` (32K): **60.8%** (`73/120`, 46 cut)
+- `LiveCodeBench v6` (32K): **52.6%** (`92/175`, 82 cut)
+- `HumanEval+`: Direct **86.0%** (`141/164`) | Think **93.3%** (`153/164`, 0 cut)
+- `MBPP+`: Direct **68.3%** (`258/378`) | Think **74.1%** (`280/378`, 5 cut)
+- `HumanEvalFix`: Direct **49.4%** (`81/164`) | Think **58.5%** (`96/164`, 7 cut)
+- `MMLU-Pro 500` (Think, 8K): **57.0%** (`285/500`, 238 cut)
+- `GPQA Diamond 198` (Think, 16K, quarantined): **47.0%** (`93/198`, 128 cut)
+
 ## 9B baselines (no loop)
 One R9700 each, llama-server -np 8, temp 0.6 / top-p 0.95 / top-k 20, 32k-token cap. AIME 2025: 30 problems x 4
 samples. LiveCodeBench v6: 175 problems x 1. Answers with full thinking: perseus `/mnt/md0/evals/runs/<run>/`.
