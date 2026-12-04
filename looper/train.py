@@ -358,6 +358,14 @@ def main():
     ap.add_argument("--halt-hidden", type=int, default=64, help="hidden width of HaltingHead bottleneck")
     ap.add_argument("--lam-halt", type=float, default=0.5, help="BCE loss weight for HaltingHead")
     ap.add_argument("--halt-eps", type=float, default=0.05, help="CE tolerance (nats) for oracle 'settled at pass p' halting label")
+    ap.add_argument("--skip-gate", action="store_true", help="add Pass-0 T=1 SkipGateHead (trained detached with coda_lora=True labels under --anytime)")
+    ap.add_argument("--skip-hidden", type=int, default=64, help="hidden width of SkipGateHead bottleneck")
+    ap.add_argument("--lam-skip", type=float, default=1.0, help="BCE loss weight for SkipGateHead")
+    ap.add_argument("--skip-lr", type=float, default=1.5e-3, help="learning rate for SkipGateHead")
+    # Stage-2 polish & watchdog
+    ap.add_argument("--init-adapter", default="", help="optional Stage-1 adapter .safetensors to initialize weights from (inherits its .json cfg)")
+    ap.add_argument("--patience", type=int, default=0, help="watchdog: early-stop if held-out val CE fails to improve for N evals (0=off)")
+    ap.add_argument("--max-lora-share", type=float, default=0.0, help="watchdog: early-stop if lora_logit_share exceeds this ceiling (0=off)")
     # Training modes
     ap.add_argument("--anytime", action="store_true", help="CE + KL at every depth 2..T and a monotone hinge margin (detached prev)")
     ap.add_argument("--lam-mono", type=float, default=0.8)
@@ -382,6 +390,8 @@ def main():
         raise SystemExit("--control requires LoRA; cannot combine with --no-lora")
     if a.halt_head and not a.anytime:
         raise SystemExit("--halt-head requires --anytime (needs per-pass targets to supervise halting)")
+    if a.skip_gate and not a.anytime:
+        raise SystemExit("--skip-gate requires --anytime (needs final-pass targets to supervise T=1 skip)")
 
     from transformers import AutoTokenizer
     from looper.backbones import load_base_model, detect_backbone, resolve_special_tokens
@@ -393,35 +403,51 @@ def main():
     base = load_base_model(a.model, dtype=torch.bfloat16).to(dev)
     bb = detect_backbone(base)
     sp_toks = resolve_special_tokens(tok)
-    cfg_kw = {
-        "t_max": a.t_max, "momentum": a.momentum,
-        "use_rem": not a.no_rem, "halt_head": a.halt_head, "halt_hidden": a.halt_hidden,
-    }
-    if a.coda_lora_layers is not None:
-        cfg_kw["coda_lora_layers"] = a.coda_lora_layers
-    if a.lora_rank is not None:
-        cfg_kw["lora_rank"] = a.lora_rank
-    if a.lora_alpha is not None:
-        cfg_kw["lora_alpha"] = a.lora_alpha
-    if a.entry_rank is not None:
-        cfg_kw["entry_rank"] = a.entry_rank
-    if a.mixer_rank is not None:
-        cfg_kw["mixer_rank"] = a.mixer_rank
-    if a.no_lora:
-        cfg_kw["lora_rank"] = 0
-        cfg_kw["coda_lora_layers"] = 0
-    cfg = LoopConfig.for_model(
-        bb.n_layers,
-        interval=bb.macro_block_size,
-        hidden_size=bb.hidden_size,
-        scale_ranks=a.scale_ranks,
-        **cfg_kw,
-    )
-    if a.core_start is not None:
-        cfg.core_start = a.core_start
-    if a.core_end is not None:
-        cfg.core_end = a.core_end
+    if a.init_adapter:
+        init_cfg_path = a.init_adapter.rsplit(".", 1)[0] + ".json"
+        cfg = LoopConfig.from_dict(json.load(open(init_cfg_path)))
+        if a.skip_gate:
+            cfg.skip_gate = True
+            cfg.skip_hidden = a.skip_hidden
+        if a.halt_head:
+            cfg.halt_head = True
+            cfg.halt_hidden = a.halt_hidden
+        if a.t_max != cfg.t_max:
+            cfg.t_max = a.t_max
+    else:
+        cfg_kw = {
+            "t_max": a.t_max, "momentum": a.momentum,
+            "use_rem": not a.no_rem, "halt_head": a.halt_head, "halt_hidden": a.halt_hidden,
+            "skip_gate": a.skip_gate, "skip_hidden": a.skip_hidden,
+        }
+        if a.coda_lora_layers is not None:
+            cfg_kw["coda_lora_layers"] = a.coda_lora_layers
+        if a.lora_rank is not None:
+            cfg_kw["lora_rank"] = a.lora_rank
+        if a.lora_alpha is not None:
+            cfg_kw["lora_alpha"] = a.lora_alpha
+        if a.entry_rank is not None:
+            cfg_kw["entry_rank"] = a.entry_rank
+        if a.mixer_rank is not None:
+            cfg_kw["mixer_rank"] = a.mixer_rank
+        if a.no_lora:
+            cfg_kw["lora_rank"] = 0
+            cfg_kw["coda_lora_layers"] = 0
+        cfg = LoopConfig.for_model(
+            bb.n_layers,
+            interval=bb.macro_block_size,
+            hidden_size=bb.hidden_size,
+            scale_ranks=a.scale_ranks,
+            **cfg_kw,
+        )
+        if a.core_start is not None:
+            cfg.core_start = a.core_start
+        if a.core_end is not None:
+            cfg.core_end = a.core_end
     lm = LoopedQwen35(base, cfg).to(dev)
+    if a.init_adapter:
+        lm.load(a.init_adapter, allow_missing_prefixes=("skip.", "halt."))
+        print(f"Initialized adapter weights from {a.init_adapter}", flush=True)
     lm.train()
     base.eval()   # no dropout in the frozen model
     sr = tuple(int(x) for x in a.steps_range.split(","))
@@ -448,10 +474,12 @@ def main():
     weights = [float(x) for x in a.depth_weights.split(",")] if a.depth_weights else None
 
     params = lm.adapter_state()
-    gate_wd, gate_nowd, lora_wd, lora_nowd, halt_wd, halt_nowd = [], [], [], [], [], []
+    gate_wd, gate_nowd, lora_wd, lora_nowd, halt_wd, halt_nowd, skip_wd, skip_nowd = [], [], [], [], [], [], [], []
     for k, p in params.items():
         no_wd = LoopedQwen35.is_no_weight_decay_key(k)
-        if k.startswith("halt."):
+        if k.startswith("skip."):
+            (skip_nowd if no_wd else skip_wd).append(p)
+        elif k.startswith("halt."):
             (halt_nowd if no_wd else halt_wd).append(p)
         elif LoopedQwen35.is_lora_key(k):
             (lora_nowd if no_wd else lora_wd).append(p)
@@ -470,11 +498,16 @@ def main():
         groups.append({"name": "halt_wd", "kind": "halt", "params": halt_wd, "lr": a.lr, "weight_decay": 0.01})
     if halt_nowd:
         groups.append({"name": "halt_nowd", "kind": "halt", "params": halt_nowd, "lr": a.lr, "weight_decay": 0.0})
+    if skip_wd:
+        groups.append({"name": "skip_wd", "kind": "skip", "params": skip_wd, "lr": a.skip_lr, "weight_decay": 0.01})
+    if skip_nowd:
+        groups.append({"name": "skip_nowd", "kind": "skip", "params": skip_nowd, "lr": a.skip_lr, "weight_decay": 0.0})
     opt = torch.optim.AdamW(groups)
     base_lrs = [g["lr"] for g in opt.param_groups]
     gate_params = gate_wd + gate_nowd
     lora_params = lora_wd + lora_nowd
     halt_params = halt_wd + halt_nowd
+    skip_params = skip_wd + skip_nowd
 
     if a.freeze_lora_steps > 0 and lm.has_lora and not a.control:
         lm.set_lora_requires_grad(False)
@@ -507,10 +540,14 @@ def main():
         probe_kw, probe_anchor, probe_m0 = lm.stem(probe_x)
 
     start_step = 1
+    best_val_ce = float("inf")
+    bad_evals = 0
     state_path = f"{a.out}/train_state.pt"
     if a.resume and os.path.exists(state_path):
         ck = torch.load(state_path, map_location="cpu", weights_only=False)
         resumed = int(ck["step"])
+        best_val_ce = float(ck.get("best_val_ce", float("inf")))
+        bad_evals = int(ck.get("bad_evals", 0))
         ad_path = f"{a.out}/adapter-{resumed}.safetensors"
         if os.path.exists(ad_path):
             lm.load(ad_path)
@@ -558,10 +595,11 @@ def main():
         for g, blr in zip(opt.param_groups, base_lrs):
             g["lr"] = blr * (f_lora if g["kind"] == "lora" else f_gate)
 
-        stats = {"ce": 0.0, "kl": 0.0, "ret_kl": 0.0, "halt": 0.0, "T": [], "n_ret": 0}
+        stats = {"ce": 0.0, "kl": 0.0, "ret_kl": 0.0, "halt": 0.0, "skip": 0.0, "T": [], "n_ret": 0}
         sup_weight_sum = 0.0
         ret_weight_sum = 0.0
         halt_weight_sum = 0.0
+        skip_weight_sum = 0.0
         for _ in range(a.accum):
             T = 1 if a.control else sample_depth(rng, a.t_max, weights)
             stats["T"].append(T)
@@ -656,6 +694,8 @@ def main():
                     ms = lm.passes(kw, anchor, m0, T, ckpt=True)
                     prev, ces = ce0, []
                     need_halt = (lm.halt is not None and T >= 3 and a.lam_halt > 0.0)
+                    need_skip = (lm.skip is not None and T >= 2 and a.lam_skip > 0.0)
+                    need_tok_stats = need_halt or need_skip
                     tok_ces, tok_preds = [], []
                     ms_grads = []
                     ce_val = kl_val = 0.0
@@ -665,9 +705,9 @@ def main():
                         res = chunked_supervised_losses(
                             lm, s_norm[ce_mask], tg_ans, kl_in_ans if need_kl else None, t_v, t_i,
                             stop_token_id=stop_token_id, t_stop_lp=t_stop_lp, lam_stop=a.lam_stop,
-                            return_tok_stats=need_halt,
+                            return_tok_stats=need_tok_stats,
                         )
-                        if need_halt:
+                        if need_tok_stats:
                             ce_p, kl_p, cv, pv = res
                             tok_ces.append(cv); tok_preds.append(pv)
                         else:
@@ -694,6 +734,27 @@ def main():
                         stats["halt"] += h_loss.item() * share
                         halt_weight_sum += share
                         del h_loss
+                    if need_skip:
+                        # Detached Pass-0 T=1 SkipGateHead supervised with coda_lora=True (matching decode fast-path!)
+                        ce_fin, pr_fin = tok_ces[-1], tok_preds[-1]
+                        with torch.no_grad():
+                            s0_norm, _ = lm.coda(kw, m0, lora=True)
+                            s0_ans = s0_norm[ce_mask]
+                            c0_parts, p0_parts = [], []
+                            for i in range(0, len(s0_ans), CHUNK):
+                                lg0 = lm.base.lm_head(s0_ans[i:i + CHUNK]).float()
+                                c0_parts.append(F.cross_entropy(lg0, tg_ans[i:i + CHUNK], reduction="none"))
+                                p0_parts.append(lg0.argmax(-1))
+                            ce_t1 = torch.cat(c0_parts)
+                            pr_t1 = torch.cat(p0_parts)
+                            y_skip = ((pr_t1 == pr_fin) & (ce_t1 <= ce_fin + a.halt_eps)).float()
+                            del s0_norm, s0_ans, c0_parts, p0_parts, ce_t1, pr_t1
+                        s_lg = lm.skip(m0.detach(), anchor.detach())[ce_mask]
+                        s_loss = F.binary_cross_entropy_with_logits(s_lg, y_skip)
+                        (a.lam_skip * s_loss * share).backward()
+                        stats["skip"] += s_loss.item() * share
+                        skip_weight_sum += share
+                        del s_lg, s_loss, y_skip
                     torch.autograd.backward(ms[1:], ms_grads)
                     stats.setdefault("ce_d", []).append([round(ce0.item(), 4)] + ces)
                     stats["ce"] += ce_val * share
@@ -718,14 +779,16 @@ def main():
         if a.no_separate_clip:
             active = [p for p in params.values() if p.requires_grad and p.grad is not None]
             gn = torch.nn.utils.clip_grad_norm_(active, 1.0).item() if active else 0.0
-            gn_gate, gn_lora, gn_halt = gn, 0.0, 0.0
+            gn_gate, gn_lora, gn_halt, gn_skip = gn, 0.0, 0.0, 0.0
         else:
             active_g = [p for p in gate_params if p.requires_grad and p.grad is not None]
             active_l = [p for p in lora_params if p.requires_grad and p.grad is not None]
             active_h = [p for p in halt_params if p.requires_grad and p.grad is not None]
+            active_s = [p for p in skip_params if p.requires_grad and p.grad is not None]
             gn_gate = torch.nn.utils.clip_grad_norm_(active_g, 1.0).item() if active_g else 0.0
             gn_lora = torch.nn.utils.clip_grad_norm_(active_l, 1.0).item() if active_l else 0.0
             gn_halt = torch.nn.utils.clip_grad_norm_(active_h, 1.0).item() if active_h else 0.0
+            gn_skip = torch.nn.utils.clip_grad_norm_(active_s, 1.0).item() if active_s else 0.0
             gn = math.hypot(gn_gate, gn_lora)
 
         opt.step()
@@ -736,18 +799,26 @@ def main():
             "kl": round(stats["kl"] / sup_weight_sum, 5) if sup_weight_sum > 0 else None,
             **({"ret_kl": round(stats["ret_kl"] / ret_weight_sum, 5)} if ret_weight_sum > 0 else {}),
             **({"halt": round(stats["halt"] / halt_weight_sum, 4)} if halt_weight_sum > 0 else {}),
+            **({"skip": round(stats["skip"] / skip_weight_sum, 4)} if skip_weight_sum > 0 else {}),
             "T": stats["T"],
             **({"ce_d": stats["ce_d"]} if "ce_d" in stats else {}),
             "gn_gate": round(gn_gate, 3),
             "gn_lora": round(gn_lora, 3),
             **({"gn_halt": round(gn_halt, 3)} if halt_params else {}),
+            **({"gn_skip": round(gn_skip, 3)} if skip_params else {}),
             "lr_g": round(f_gate, 4),
             "lr_l": round(f_lora, 4),
             "s": round(time.time() - t0, 1),
             "mem_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if dev == "cuda" else None,
         }
-        if a.telemetry_every > 0 and (step % a.telemetry_every == 0 or step == a.steps):
-            tel = lm.gate_telemetry(probe_kw, probe_anchor, probe_m0, T=a.t_max, include_logits=(step == a.steps))
+        is_eval_step = bool((val or val_mix) and (step % a.eval_every == 0 or step == a.steps))
+        want_tel = bool(a.telemetry_every > 0 and (step % a.telemetry_every == 0 or step == a.steps))
+        tel = None
+        if want_tel or (is_eval_step and a.max_lora_share > 0):
+            tel = lm.gate_telemetry(
+                probe_kw, probe_anchor, probe_m0, T=a.t_max,
+                include_logits=(step == a.steps or (is_eval_step and a.max_lora_share > 0)),
+            )
             rec["tel"] = tel
             if not a.control and step >= 200 and tel.get("entry_rel_shift", 0.0) < 0.05:
                 print(f"[WARN] step {step}: entry_rel_shift={tel['entry_rel_shift']} < 0.05 (loop gates near closed!)",
@@ -755,20 +826,44 @@ def main():
         log.write(json.dumps(rec) + "\n")
         if step % 20 == 0 or "tel" in rec:
             print(json.dumps(rec), flush=True); log.flush()
-        if (val or val_mix) and (step % a.eval_every == 0 or step == a.steps):
+        watchdog_stop = False
+        if is_eval_step:
             if val:
                 curve = depth_curve(lm, tok, val, dev, a.t_max, a.omega, max_len=a.max_len)
                 print(f"step {step} depth curve:", json.dumps(curve), flush=True)
                 log.write(json.dumps({"step": step, "curve": curve}) + "\n"); log.flush()
+                cand_ces = [curve[f"T{t}"]["ce"] for t in range(2, a.t_max + 1) if f"T{t}" in curve]
+                if a.control and "T1L" in curve:
+                    cand_ces = [curve["T1L"]["ce"]]
+                if cand_ces:
+                    cur_ce = min(cand_ces)
+                    if cur_ce < best_val_ce - 1e-5:
+                        best_val_ce = cur_ce
+                        bad_evals = 0
+                        lm.save(f"{a.out}/adapter-best.safetensors")
+                        print(f"[WATCHDOG] step {step}: NEW BEST val_ce={best_val_ce:.5f}", flush=True)
+                    else:
+                        bad_evals += 1
+                        print(f"[WATCHDOG] step {step}: val_ce={cur_ce:.5f} >= best {best_val_ce:.5f} (bad_evals={bad_evals})", flush=True)
+                        if a.patience > 0 and step >= 200 and bad_evals >= a.patience:
+                            print(f"[WATCHDOG] early-stopping at step {step} (patience={a.patience})", flush=True)
+                            watchdog_stop = True
             if val_mix:
                 lcurve = depth_curve(lm, tok, val_mix, dev, a.t_max, a.omega, batch=a.mix_batch, max_len=1024)
                 print(f"step {step} latent curve:", json.dumps(lcurve), flush=True)
                 log.write(json.dumps({"step": step, "latent_curve": lcurve}) + "\n"); log.flush()
-        if step % a.ckpt_every == 0 or step == a.steps or preempted[0]:
+            if a.max_lora_share > 0 and tel is not None and not a.control:
+                lshare = tel.get("lora_logit_share", 0.0)
+                if lshare > a.max_lora_share:
+                    print(f"[WATCHDOG] early-stopping at step {step}: lora_logit_share={lshare:.4f} > {a.max_lora_share}", flush=True)
+                    watchdog_stop = True
+        if step % a.ckpt_every == 0 or step == a.steps or preempted[0] or watchdog_stop:
             lm.save(f"{a.out}/adapter-{step}.safetensors")
             tmp_st = f"{a.out}/train_state.pt.tmp"
             torch.save({
                 "step": step,
+                "best_val_ce": best_val_ce,
+                "bad_evals": bad_evals,
                 "opt": opt.state_dict(),
                 "rng": rng.getstate(),
                 "torch_rng": torch.get_rng_state(),
@@ -778,6 +873,8 @@ def main():
                 print(f"[PREEMPT] checkpoint saved at step {step}; exiting cleanly (143)", flush=True)
                 log.flush()
                 sys.exit(143)
+            if watchdog_stop:
+                break
     print(f"done in {time.time() - t0:.0f} s", flush=True)
 
 

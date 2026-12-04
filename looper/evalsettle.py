@@ -349,6 +349,11 @@ def evaluate_traces(model_dir: str, adapter_path: str, traces_path: str, val_tra
     n_tok_total = 0
     halt_scores = defaultdict(list)
     halt_labels = defaultdict(list)
+    skip_scores = []
+    skip_labels = []
+    skip_ce_t1c = []  # per-token CE of T=1 with coda_lora=True (matching decode fast-path)
+    all_ce_cols = [[] for _ in range(t_max)]
+    all_halt_cols = [[] for _ in range(max(0, t_max - 2))]
 
     with torch.no_grad():
         for it in items:
@@ -399,14 +404,34 @@ def evaluate_traces(model_dir: str, adapter_path: str, traces_path: str, val_tra
                     ent0 = torch.cat(ent_chunks)
 
             # Evaluate HaltingHead AUROC against primary eps_list[0]
+            eps0 = eps_list[0]
             if lm.halt is not None and t_max >= 3:
-                eps0 = eps_list[0]
                 for p_ in range(1, t_max - 1):
                     pi = min(p_ - 1, cfg.slots - 1)
-                    hp = torch.sigmoid(lm.halt(ms[p_], ms[p_ - 1], pi)[mask]).float().cpu().tolist()
+                    hp_t = torch.sigmoid(lm.halt(ms[p_], ms[p_ - 1], pi)[mask]).float().cpu()
+                    all_halt_cols[p_ - 1].append(hp_t)
                     y_exit = ((preds[p_] == preds[-1]) & (ces[p_] <= ces[-1] + eps0)).int().tolist()
-                    halt_scores[p_ + 1].extend(hp)
+                    halt_scores[p_ + 1].extend(hp_t.tolist())
                     halt_labels[p_ + 1].extend(y_exit)
+
+            # Evaluate Pass-0 SkipGateHead AUROC & Pareto (with coda_lora=True fast-path!)
+            if lm.skip is not None:
+                sp_t = torch.sigmoid(lm.skip(m0, anchor)[mask]).float().cpu()
+                norm0c, _ = lm.coda(kw, m0, lora=True)
+                h0c = norm0c[mask]
+                c0c_parts, p0c_parts = [], []
+                for i in range(0, n_ans, CHUNK):
+                    lg0c = lm.backbone.lm_head(h0c[i:i + CHUNK]).float()
+                    c0c_parts.append(F.cross_entropy(lg0c, tg_ans[i:i + CHUNK], reduction="none").cpu())
+                    p0c_parts.append(lg0c.argmax(-1).cpu())
+                ce0c = torch.cat(c0c_parts)
+                pr0c = torch.cat(p0c_parts)
+                y_skip = ((pr0c == preds[-1]) & (ce0c <= ces[-1] + eps0)).int().tolist()
+                skip_scores.extend(sp_t.tolist())
+                skip_labels.extend(y_skip)
+                skip_ce_t1c.append(ce0c)
+                for p_ in range(t_max):
+                    all_ce_cols[p_].append(ces[p_])
 
             dom = it.get("domain", "unknown")
             for eps in eps_list:
@@ -427,6 +452,35 @@ def evaluate_traces(model_dir: str, adapter_path: str, traces_path: str, val_tra
                         loop_only_counts[eps]["all"][y - 1] += 1
                         loop_only_counts[eps]["high_entropy" if e0 >= 1.0 else "low_entropy"][y - 1] += 1
 
+    skip_pareto = []
+    skip_auroc = _auroc(skip_scores, skip_labels) if skip_scores else None
+    if skip_scores and skip_ce_t1c:
+        sp_all = torch.tensor(skip_scores, dtype=torch.float32)
+        ce_t1c_all = torch.cat(skip_ce_t1c)
+        ce_mat = torch.stack([ce_t1c_all] + [torch.cat(all_ce_cols[p_]) for p_ in range(1, t_max)], dim=0)
+        halt_mat = (
+            torch.stack([torch.cat(c) for c in all_halt_cols], dim=0)
+            if (all_halt_cols and all_halt_cols[0]) else None
+        )
+        ce_tmax = float(ce_mat[-1].mean().item())
+        for hthr in (0.98, 0.95):
+            for sthr in (1.01, 0.95, 0.90, 0.85, 0.80, 0.70, 0.60):
+                chosen = torch.full((len(sp_all),), t_max - 1, dtype=torch.long)
+                if halt_mat is not None:
+                    for p_idx in range(halt_mat.shape[0] - 1, -1, -1):
+                        chosen = torch.where(halt_mat[p_idx] >= hthr, torch.full_like(chosen, p_idx + 1), chosen)
+                skipped = sp_all >= sthr
+                chosen = torch.where(skipped, torch.zeros_like(chosen), chosen)
+                ce_sel = float(ce_mat.gather(0, chosen.unsqueeze(0)).squeeze(0).mean().item())
+                skip_pareto.append({
+                    "halt_thr": hthr,
+                    "skip_thr": "off" if sthr > 1.0 else sthr,
+                    "t1_skip_rate": round(float(skipped.float().mean().item()), 4),
+                    "mean_T": round(float((chosen + 1).float().mean().item()), 3),
+                    "ce": round(ce_sel, 5),
+                    "delta_vs_Tmax": round(ce_sel - ce_tmax, 5),
+                })
+
     report = {
         "model": model_dir,
         "adapter": adapter_path,
@@ -438,6 +492,8 @@ def evaluate_traces(model_dir: str, adapter_path: str, traces_path: str, val_tra
             f"T{t}": round(a, 4) if a is not None else None
             for t, a in ((t, _auroc(halt_scores[t], halt_labels[t])) for t in sorted(halt_scores))
         },
+        "skip_gate_auroc": round(skip_auroc, 4) if skip_auroc is not None else None,
+        "skip_pareto": skip_pareto,
         "by_eps": {},
     }
     for eps in eps_list:
@@ -473,6 +529,15 @@ def main():
     print(f"CE by T: {rep['ce_by_T']}", flush=True)
     if rep["halt_auroc_by_T"]:
         print(f"HaltingHead AUROC: {rep['halt_auroc_by_T']}", flush=True)
+    if rep.get("skip_gate_auroc") is not None:
+        print(f"SkipGateHead AUROC: {rep['skip_gate_auroc']}", flush=True)
+        for row in rep.get("skip_pareto", []):
+            if row["halt_thr"] == 0.98:
+                print(
+                    f"  [pareto h=0.98 skip={str(row['skip_thr']):>4s}] skip={100*row['t1_skip_rate']:5.1f}% "
+                    f"mean_T={row['mean_T']:.3f} ce={row['ce']:.5f} (dTmax={row['delta_vs_Tmax']:+.5f})",
+                    flush=True,
+                )
     primary = rep["by_eps"][f"eps={eps_list[0]}"]["all_tokens_T1_to_Tmax"]
     for name in ("all", "in_think", "post_think", "high_entropy", "low_entropy"):
         if name in primary:

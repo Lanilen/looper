@@ -245,6 +245,58 @@ def main():
     assert q2_lm.entry.g_state_base.grad is not None
     print("  StandardCausalBackbone (dense CausalLM identity + cached decode + grads): OK")
 
+    # SkipGateHead + sync_pass_caches + B=1 true early-exit break + skip_thr vs skip_thr_think check
+    q2_s_base = Qwen2ForCausalLM(q2_cfg).to(DEV).eval()
+    q2_s_cfg = LoopConfig.for_model(
+        6, interval=1, hidden_size=64, scale_ranks=True, t_max=4,
+        use_rem=False, halt_head=True, skip_gate=True,
+    )
+    q2_slm = LoopedLM(q2_s_base, q2_s_cfg).to(DEV)
+    assert q2_slm.skip is not None
+    for k in ("skip.norm_m", "skip.norm_d", "skip.fc1.bias", "skip.fc2.bias"):
+        assert LoopedQwen35.is_no_weight_decay_key(k), f"{k} must be no_wd"
+    assert not LoopedQwen35.is_no_weight_decay_key("skip.fc1.weight")
+    with torch.no_grad():
+        kw_s, anc_s, m0_s = q2_slm.stem(q2_ids)
+        # Zero-init fc2 -> sigmoid(0) == 0.5
+        sp0 = torch.sigmoid(q2_slm.skip(m0_s, anc_s))
+        assert (sp0 - 0.5).abs().max().item() < 1e-6, "SkipGateHead must zero-init to p=0.5"
+        # Save Stage-1 (no skip) and load into Stage-2 (with skip) via allow_missing_prefixes
+        with tempfile.TemporaryDirectory() as td:
+            p1 = f"{td}/stage1.safetensors"
+            q2_lm.save(p1)
+            q2_slm.load(p1, allow_missing_prefixes=("skip.",))
+        # Perturb weights so coda_lora != base and passes differ
+        for k, p in q2_slm.adapter_state().items():
+            if not k.startswith(("skip.", "halt.")):
+                p.add_(torch.randn_like(p) * 0.05)
+        # B=1 decode: step 1 skips at T=1 (sync_pass_caches!), step 2 runs full loop (must not crash on cache len!)
+        c_b1 = [DynamicCache(config=q2_s_base.config) for _ in range(4)]
+        b1_pre = q2_ids[:1, :-2]
+        m_b1 = torch.ones_like(b1_pre)
+        p_b1 = torch.arange(b1_pre.shape[1], device=DEV).unsqueeze(0)
+        _ = _forward(q2_slm, b1_pre, m_b1, p_b1, c_b1, "loop", 4, 0.15, is_prefill=True, halt_thr=0.98, skip_thr=0.4)
+        st1 = {}
+        m_b1 = torch.cat([m_b1, torch.ones(1, 1, dtype=m_b1.dtype, device=DEV)], -1)
+        p_b1 = torch.full((1, 1), b1_pre.shape[1], device=DEV)
+        # Outside <think> with skip_thr=0.4 (< 0.5) -> must skip at T=1 and sync caches[1..3]
+        _ = _forward(q2_slm, q2_ids[:1, -2:-1], m_b1, p_b1, c_b1, "loop", 4, 0.15, stats=st1,
+                     is_prefill=False, think_mask=torch.tensor([False], device=DEV),
+                     halt_thr=0.98, skip_thr=0.4, skip_thr_think=2.0)
+        assert st1["exit"] == [1] and st1["t1_skip"] == [1], f"expected T=1 skip, got {st1}"
+        # Inside <think> with skip_thr_think=2.0 (>1.0) -> must NOT skip at T=1, and must break cleanly on halt_thr=0.4
+        st2 = {}
+        m_b1 = torch.cat([m_b1, torch.ones(1, 1, dtype=m_b1.dtype, device=DEV)], -1)
+        p_b1 = p_b1 + 1
+        _ = _forward(q2_slm, q2_ids[:1, -1:], m_b1, p_b1, c_b1, "loop", 4, 0.15, stats=st2,
+                     is_prefill=False, think_mask=torch.tensor([True], device=DEV),
+                     halt_thr=0.4, skip_thr=0.4, skip_thr_think=2.0)
+        assert st2["exit"] == [2] and st2["t1_skip"] == [0], f"expected T=2 early exit break inside <think>, got {st2}"
+        # Verify all 4 pass caches stayed exact-length synchronized!
+        lens = [c.layers[q2_s_cfg.core_start].keys.shape[2] for c in c_b1]
+        assert len(set(lens)) == 1 and lens[0] == q2_ids.shape[1], f"pass caches desynced: {lens}"
+    print("  SkipGateHead + sync_pass_caches + B=1 early-exit break + think/post-think gating: OK")
+
     print("all checks passed")
 
 

@@ -59,19 +59,73 @@ def _apply_omega(ms, p, omega, think_mask=None):
     return torch.where(think_mask[:, None, None], nudged, ms[p])
 
 
+def _is_linear_layer(layer) -> bool:
+    return hasattr(layer, "recurrent_states") and hasattr(layer, "conv_states")
+
+
+def _is_kv_layer(layer) -> bool:
+    return hasattr(layer, "keys") and hasattr(layer, "values") and not _is_linear_layer(layer)
+
+
+@torch.no_grad()
+def sync_pass_caches(caches: list, src_idx: int, dst_start: int, core_start: int, core_end: int) -> None:
+    """Keep skipped pass caches exact-length aligned with `caches[src_idx]` after early exit or T=1 skip.
+    - Full-attention KV layers inside `[core_start, core_end)`: append `caches[src_idx]`'s newest single-token
+      `(k_t, v_t)` slice to each skipped pass cache.
+    - Hybrid linear-attention (GDN) layers inside `[core_start, core_end)`: in-place copy `conv_states` and
+      `recurrent_states` so subsequent deeper tokens see exact aligned recurrent state."""
+    if dst_start >= len(caches) or src_idx >= len(caches):
+        return
+    csrc = caches[src_idx]
+    for p in range(dst_start, len(caches)):
+        cp = caches[p]
+        for il in range(core_start, core_end):
+            if il >= len(csrc.layers) or il >= len(cp.layers):
+                continue
+            ls = csrc.layers[il]
+            lp = cp.layers[il]
+            if _is_kv_layer(ls) and ls.keys is not None and ls.keys.numel() > 0:
+                k_new = ls.keys[:, :, -1:, :]
+                v_new = ls.values[:, :, -1:, :]
+                if getattr(lp, "keys", None) is None or lp.keys.numel() == 0:
+                    lp.keys = k_new.clone()
+                    lp.values = v_new.clone()
+                else:
+                    lp.keys = torch.cat([lp.keys, k_new], dim=2)
+                    lp.values = torch.cat([lp.values, v_new], dim=2)
+            elif _is_linear_layer(ls) and _is_linear_layer(lp):
+                if isinstance(ls.conv_states, dict) and isinstance(lp.conv_states, dict):
+                    for k, v in ls.conv_states.items():
+                        if k in lp.conv_states and lp.conv_states[k] is not None and v is not None:
+                            lp.conv_states[k].copy_(v)
+                    for k, v in ls.recurrent_states.items():
+                        if k in lp.recurrent_states and lp.recurrent_states[k] is not None and v is not None:
+                            lp.recurrent_states[k].copy_(v)
+                else:
+                    if ls.conv_states is not None and lp.conv_states is not None:
+                        lp.conv_states.copy_(ls.conv_states)
+                    if ls.recurrent_states is not None and lp.recurrent_states is not None:
+                        lp.recurrent_states.copy_(ls.recurrent_states)
+
+
 def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_tau=None, stats=None,
-             is_prefill=False, think_mask=None, halt_thr=None):
+             is_prefill=False, think_mask=None, halt_thr=None, skip_thr=None, skip_thr_think=None):
     """Logits for the last position.
-    - Never applies LoopCD (`omega`), `exit_tau`, or `halt_thr` during prompt prefill (`is_prefill=True` or
-      `ids.shape[1] > 1`), keeping coda KV/DeltaNet prompt caches uncorrupted.
+    - Never applies LoopCD (`omega`), `skip_thr`, `exit_tau`, or `halt_thr` during prompt prefill (`is_prefill=True`
+      or `ids.shape[1] > 1`), keeping coda KV/DeltaNet prompt caches uncorrupted.
     - During decode, LoopCD (`omega`) is gated strictly by `think_mask` (True only while inside <think>).
-    - `halt_thr`: if `lm.halt` is present, read each decode token out at the first pass p >= 1 whose learned
-      `sigmoid(halt(m_p, m_{p-1}, pi)) >= halt_thr` (can exit right at T=2!).
+    - `skip_thr` / `skip_thr_think`: if `lm.skip` is present, skips core passes 1..T-1 when
+      `sigmoid(skip(m0, anchor)) >= thr` (using `skip_thr_think` inside <think> if provided, else `skip_thr`;
+      pass `skip_thr_think > 1.0` to keep LoopCD active inside <think> while skipping aggressively outside).
+      Always keeps `coda_lora=True` on T=1 skip to preserve </think> closure alignment.
+    - `halt_thr`: if `lm.halt` is present, reads each decode token out at the first pass p >= 1 whose learned
+      `sigmoid(halt(m_p, m_{p-1}, pi)) >= halt_thr` (true early-exit `break` + cache sync when batch size == 1).
     - `exit_tau`: step-norm fallback rule (`||m_p - m_{p-1}|| / ||m_p|| < exit_tau`)."""
     emb, kw = lm.backbone.prepare_decode(ids, mask, pos2d, caches[0])
     cs, ce = lm.cfg.core_start, lm.cfg.core_end
     prefill = bool(is_prefill or ids.shape[1] > 1)
     eff_think_mask = None if prefill else think_mask
+    B = ids.shape[0]
     h = emb
     for il in range(cs):
         h = lm._layer(il, h, kw, cache=caches[0])
@@ -83,38 +137,113 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_ta
     else:
         for il in range(cs, ce):
             h = lm._layer(il, h, kw, cache=caches[0])
-        use_halt = (halt_thr is not None and lm.halt is not None and not prefill and T >= 2)
-        use_tau = (not use_halt and exit_tau is not None and not prefill and T >= 2)
-        rem_as = lm.cfg.t_max if ((use_halt or use_tau) and lm.cfg.use_rem) else None
-        eff_mom = 0.0 if prefill else momentum
-        ms = lm.passes(kw, anchor, h, T, caches=caches, momentum=eff_mom, rem_as=rem_as)
-        if use_halt:
-            probs = torch.stack([
-                torch.sigmoid(lm.halt(ms[p], ms[p - 1], min(p - 1, lm.cfg.slots - 1)))
-                for p in range(1, T)
-            ])   # (T-1, B, L)
-            settled = probs >= halt_thr
-            first = torch.where(settled.any(0), settled.float().argmax(0) + 1, torch.full_like(probs[0], T - 1).long())
-            cand = torch.stack([_apply_omega(ms, p, omega, eff_think_mask) for p in range(1, T)])
-            idx = (first - 1)[None, ..., None].expand(1, *cand.shape[1:])
-            out = cand.gather(0, idx)[0]
+        m0 = h
+        use_skip = (
+            lm.skip is not None and not prefill and T >= 2
+            and (skip_thr is not None or skip_thr_think is not None)
+        )
+        skipped = None
+        if use_skip:
+            sp = torch.sigmoid(lm.skip(m0, anchor))  # (B, L)
+            thr_o = float(skip_thr) if skip_thr is not None else 2.0
+            thr_t = float(skip_thr_think) if skip_thr_think is not None else thr_o
+            if eff_think_mask is not None:
+                thr_b = torch.where(
+                    eff_think_mask[:, None],
+                    torch.full((B, 1), thr_t, device=sp.device, dtype=sp.dtype),
+                    torch.full((B, 1), thr_o, device=sp.device, dtype=sp.dtype),
+                )
+            else:
+                thr_b = thr_o
+            skipped = sp >= thr_b  # (B, L)
             if stats is not None:
-                stats.setdefault("exit", []).extend((first[:, -1] + 1).tolist())
-                stats.setdefault("halt_probs", []).append(probs[:, :, -1].float().cpu())
-        elif use_tau:
-            steps = torch.stack([((ms[p].float() - ms[p - 1].float()).norm(dim=-1) /
-                                  ms[p].float().norm(dim=-1).clamp_min(1e-6)) for p in range(1, T)])   # (T-1, B, L)
-            settled = steps < exit_tau
-            first = torch.where(settled.any(0), settled.float().argmax(0) + 1, torch.full_like(steps[0], T - 1).long())
-            cand = torch.stack([_apply_omega(ms, p, omega, eff_think_mask) for p in range(1, T)])
-            idx = (first - 1)[None, ..., None].expand(1, *cand.shape[1:])
-            out = cand.gather(0, idx)[0]
+                stats.setdefault("skip_probs", []).append(sp[:, -1].float().cpu())
+
+        if skipped is not None and bool(skipped.all()):
+            # True Pass-0 T=1 fast-path: zero extra core passes!
+            sync_pass_caches(caches, src_idx=0, dst_start=1, core_start=cs, core_end=ce)
+            out = m0
+            coda_lora = True  # preserve looped </think> closure alignment
             if stats is not None:
-                stats.setdefault("exit", []).extend((first[:, -1] + 1).tolist())   # passes used, last position
-                stats.setdefault("steps", []).append(steps[:, :, -1].float().cpu())
+                stats.setdefault("exit", []).extend([1] * B)
+                stats.setdefault("t1_skip", []).extend([1] * B)
         else:
-            out = _apply_omega(ms, T - 1, omega, eff_think_mask) if T >= 2 else ms[-1]
-        coda_lora = T > 1
+            use_halt = (halt_thr is not None and lm.halt is not None and not prefill and T >= 2)
+            use_tau = (not use_halt and exit_tau is not None and not prefill and T >= 2)
+            rem_as = lm.cfg.t_max if ((use_halt or use_tau) and lm.cfg.use_rem) else None
+            eff_mom = 0.0 if prefill else momentum
+
+            if B == 1 and (use_halt or use_tau):
+                # True single-stream early-exit break + exact pass-cache sync
+                ms = [m0]
+                exit_p = T - 1
+                halt_ps, step_vs = [], []
+                for p in range(1, T):
+                    mp = lm.step_pass(kw, anchor, ms, p, T, cache=caches[p], momentum=eff_mom, rem_as=rem_as)
+                    ms.append(mp)
+                    if use_halt:
+                        hp = torch.sigmoid(lm.halt(ms[p], ms[p - 1], min(p - 1, lm.cfg.slots - 1)))
+                        halt_ps.append(hp[:, -1].float().cpu())
+                        if p < T - 1 and float(hp[0, -1].item()) >= halt_thr:
+                            sync_pass_caches(caches, src_idx=p, dst_start=p + 1, core_start=cs, core_end=ce)
+                            exit_p = p
+                            break
+                    else:
+                        sn = ((ms[p].float() - ms[p - 1].float()).norm(dim=-1) /
+                              ms[p].float().norm(dim=-1).clamp_min(1e-6))
+                        step_vs.append(sn[:, -1].float().cpu())
+                        if p < T - 1 and float(sn[0, -1].item()) < exit_tau:
+                            sync_pass_caches(caches, src_idx=p, dst_start=p + 1, core_start=cs, core_end=ce)
+                            exit_p = p
+                            break
+                out = _apply_omega(ms, exit_p, omega, eff_think_mask)
+                if stats is not None:
+                    stats.setdefault("exit", []).append(exit_p + 1)
+                    if use_skip:
+                        stats.setdefault("t1_skip", []).append(0)
+                    if halt_ps:
+                        stats.setdefault("halt_probs", []).append(torch.stack(halt_ps))
+                    if step_vs:
+                        stats.setdefault("steps", []).append(torch.stack(step_vs))
+            else:
+                ms = lm.passes(kw, anchor, m0, T, caches=caches, momentum=eff_mom, rem_as=rem_as)
+                if use_halt:
+                    probs = torch.stack([
+                        torch.sigmoid(lm.halt(ms[p], ms[p - 1], min(p - 1, lm.cfg.slots - 1)))
+                        for p in range(1, T)
+                    ])   # (T-1, B, L)
+                    settled = probs >= halt_thr
+                    first = torch.where(settled.any(0), settled.float().argmax(0) + 1, torch.full_like(probs[0], T - 1).long())
+                    cand = torch.stack([_apply_omega(ms, p, omega, eff_think_mask) for p in range(1, T)])
+                    idx = (first - 1)[None, ..., None].expand(1, *cand.shape[1:])
+                    out = cand.gather(0, idx)[0]
+                    passes_used = first[:, -1] + 1
+                    if stats is not None:
+                        stats.setdefault("halt_probs", []).append(probs[:, :, -1].float().cpu())
+                elif use_tau:
+                    steps = torch.stack([((ms[p].float() - ms[p - 1].float()).norm(dim=-1) /
+                                          ms[p].float().norm(dim=-1).clamp_min(1e-6)) for p in range(1, T)])   # (T-1, B, L)
+                    settled = steps < exit_tau
+                    first = torch.where(settled.any(0), settled.float().argmax(0) + 1, torch.full_like(steps[0], T - 1).long())
+                    cand = torch.stack([_apply_omega(ms, p, omega, eff_think_mask) for p in range(1, T)])
+                    idx = (first - 1)[None, ..., None].expand(1, *cand.shape[1:])
+                    out = cand.gather(0, idx)[0]
+                    passes_used = first[:, -1] + 1
+                    if stats is not None:
+                        stats.setdefault("steps", []).append(steps[:, :, -1].float().cpu())
+                else:
+                    out = _apply_omega(ms, T - 1, omega, eff_think_mask) if T >= 2 else ms[-1]
+                    passes_used = torch.full((B,), T, device=ids.device, dtype=torch.long)
+
+                if skipped is not None and bool(skipped.any()):
+                    out = torch.where(skipped[..., None], m0, out)
+                    passes_used = torch.where(skipped[:, -1], torch.ones_like(passes_used), passes_used)
+
+                if stats is not None and (use_halt or use_tau or use_skip):
+                    stats.setdefault("exit", []).extend(passes_used.tolist())
+                    if use_skip:
+                        stats.setdefault("t1_skip", []).extend(skipped[:, -1].long().tolist())
+            coda_lora = T > 1
     for il in range(ce, lm.backbone.n_layers):
         out = lm._layer(il, out, kw, coda=coda_lora, cache=caches[0])
     return lm.backbone.lm_head(lm.backbone.final_norm(out[:, -1:]))[:, 0].float()
@@ -138,7 +267,7 @@ def _sample(logits, temp, top_p, top_k, gen):
 @torch.no_grad()
 def generate(lm, tok, items, mode="loop", T=1, omega=0.0, thinking=True, max_new=4096, batch=16,
              temp=0.6, top_p=0.95, top_k=20, seed=0, device="cuda", log=None, momentum=0.0,
-             exit_tau=None, halt_thr=None, stats=None):
+             exit_tau=None, halt_thr=None, skip_thr=None, skip_thr_think=None, stats=None):
     lm.eval()
     sp = resolve_special_tokens(tok)
     end = sp["stop_id"]
@@ -163,7 +292,8 @@ def generate(lm, tok, items, mode="loop", T=1, omega=0.0, thinking=True, max_new
         done = torch.zeros(B, dtype=torch.bool, device=device)
         in_think = torch.full((B,), bool(thinking), dtype=torch.bool, device=device)
         logits = _forward(lm, ids, mask, pos, caches, mode, T, omega, momentum, exit_tau, None,
-                          is_prefill=True, think_mask=None, halt_thr=halt_thr)
+                          is_prefill=True, think_mask=None, halt_thr=halt_thr,
+                          skip_thr=skip_thr, skip_thr_think=skip_thr_think)
         last_pos = pos[:, -1]
         for step in range(max_new):
             nxt = _sample(logits, temp, top_p, top_k, gen)
@@ -180,9 +310,12 @@ def generate(lm, tok, items, mode="loop", T=1, omega=0.0, thinking=True, max_new
             live = ~done
             st = {} if stats is not None else None
             logits = _forward(lm, nxt[:, None], mask, last_pos[:, None], caches, mode, T, omega, momentum, exit_tau, st,
-                              is_prefill=False, think_mask=in_think, halt_thr=halt_thr)
+                              is_prefill=False, think_mask=in_think, halt_thr=halt_thr,
+                              skip_thr=skip_thr, skip_thr_think=skip_thr_think)
             if st and "exit" in st:
                 stats.setdefault("exit", []).extend(e for e, l in zip(st["exit"], live.tolist()) if l)
+                if "t1_skip" in st:
+                    stats.setdefault("t1_skip", []).extend(s for s, l in zip(st["t1_skip"], live.tolist()) if l)
                 if "steps" in st:
                     stats.setdefault("steps", []).append(st["steps"][0][:, live.cpu()])
                 if "halt_probs" in st:

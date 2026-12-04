@@ -688,15 +688,17 @@ def cmd_run(a):
                         sys.exit(143)
                     chunk = pairs_s[b0:b0 + a.par]
                     items_c = [p for _, p in chunk]
-                    gen_stats = {} if (a.exit_tau is not None or a.halt_thr is not None) else None
+                    gen_stats = {} if (a.exit_tau is not None or a.halt_thr is not None or a.skip_thr is not None or a.skip_thr_think is not None) else None
                     res = generate(
                         lm, tok, items_c, mode=a.hf_mode, T=a.T,
                         max_new=a.max_tokens, batch=len(items_c), temp=a.temp, top_p=a.top_p, top_k=a.top_k,
                         seed=1000 * s + chunk[0][0], thinking=thinking, omega=omega, momentum=mom,
-                        exit_tau=a.exit_tau, halt_thr=a.halt_thr, stats=gen_stats,
+                        exit_tau=a.exit_tau, halt_thr=a.halt_thr,
+                        skip_thr=a.skip_thr, skip_thr_think=a.skip_thr_think, stats=gen_stats,
                         log=lambda m, _b0=b0, _n=len(pairs_s): print(f"[{a.set} s{s} {_b0+len(items_c)}/{_n}] {m}", flush=True),
                     )
                     batch_mp = round(float(st.mean(gen_stats["exit"])), 3) if (gen_stats and gen_stats.get("exit")) else None
+                    batch_skip = round(float(st.mean(gen_stats["t1_skip"])), 4) if (gen_stats and gen_stats.get("t1_skip")) else None
                     with open(a.out, "a") as f:
                         for (_, p), r in zip(chunk, res):
                             raw = r["text"]
@@ -714,6 +716,8 @@ def cmd_run(a):
                             mp_val = r.get("mean_passes") if r.get("mean_passes") is not None else batch_mp
                             if mp_val is not None:
                                 rec["mean_passes"] = round(float(mp_val), 3)
+                            if batch_skip is not None:
+                                rec["t1_skip_rate"] = batch_skip
                             if a.set == "gpqa":
                                 rec["pred_letter"] = extract_mcq_letter(content, reasoning, "ABCD")
                             else:
@@ -763,11 +767,13 @@ def cmd_summary(files: list[str]):
         ok_t = [r["tokens"] for r in rs if r["ok"]]
         mp_vals = [r["mean_passes"] for r in rs if r.get("mean_passes") is not None]
         mp_s = f" | passes {st.mean(mp_vals):.2f}" if mp_vals else ""
+        sk_vals = [r["t1_skip_rate"] for r in rs if r.get("t1_skip_rate") is not None]
+        sk_s = f" (skip {100*st.mean(sk_vals):.1f}%)" if sk_vals else ""
         line = (
             f"{os.path.basename(fn)}: {sum(r['ok'] for r in rs)}/{len(rs)} = {100*acc:.1f}% | "
             f"tok mean {st.mean(r['tokens'] for r in rs):.0f} (think {st.mean(r['think_tokens'] for r in rs):.0f}), "
             f"med {st.median(r['tokens'] for r in rs):.0f}, solved {st.mean(ok_t) if ok_t else 0:.0f} | "
-            f"cut {cut}{mp_s}"
+            f"cut {cut}{mp_s}{sk_s}"
         )
         print(line, flush=True)
 
@@ -794,6 +800,8 @@ def main():
     ap.add_argument("--momentum", default="0.0", help="float or comma-separated per-pass schedule e.g. 0.01,0.02,0.04,0.08")
     ap.add_argument("--exit-tau", type=float, default=None)
     ap.add_argument("--halt-thr", type=float, default=None)
+    ap.add_argument("--skip-thr", type=float, default=None, help="Pass-0 T=1 SkipGateHead threshold (outside <think>, or overall if --skip-thr-think unset)")
+    ap.add_argument("--skip-thr-think", type=float, default=None, help="Optional separate SkipGateHead threshold inside <think> (>1.0 disables T=1 skip inside <think>)")
     ap.add_argument("--out", default="")
     ap.add_argument("--samples", type=int, default=1)
     ap.add_argument("--par", type=int, default=12)

@@ -43,6 +43,8 @@ class LoopConfig:
     use_rem: bool = True        # remaining-passes conditioning; False for early-exit models (pass p invariant to T)
     halt_head: bool = False     # learned per-token early-exit halting head on pass p >= 1
     halt_hidden: int = 64       # bottleneck width for HaltingHead
+    skip_gate: bool = False     # learned pass-0 T=1 skip gate on (m0, anchor) — zero extra core layers
+    skip_hidden: int = 64       # bottleneck width for SkipGateHead
 
     @property
     def slots(self) -> int:
@@ -206,6 +208,38 @@ class HaltingHead(nn.Module):
         return self.fc2(h).squeeze(-1) + self.pass_bias[pi]
 
 
+class SkipGateHead(nn.Module):
+    """Tiny learned Pass-0 T=1 skip gate evaluated right after pass 0 on (m0, anchor) with zero extra core layers.
+    Predicts P(token already settled at T=1 with coda_lora=True within eps nats & argmax match of T_final).
+    Keeping coda_lora=True on T=1 skip avoids reverting </think> closure to the stock model's doomloop attractor."""
+    def __init__(self, d: int, hidden: int = 64):
+        super().__init__()
+        self.norm_m = nn.Parameter(torch.ones(d))
+        self.norm_d = nn.Parameter(torch.ones(d))
+        self.fc1 = nn.Linear(2 * d + 3, hidden, bias=True)
+        self.fc2 = nn.Linear(hidden, 1, bias=True)
+        nn.init.zeros_(self.fc2.weight)
+        nn.init.zeros_(self.fc2.bias)
+
+    def forward(self, m0, anchor):
+        mf = m0.float()
+        af = anchor.float()
+        dm = mf - af
+        m_norm = mf.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        a_norm = af.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        rel_shift = dm.norm(dim=-1, keepdim=True) / m_norm
+        cos = (mf * af).sum(dim=-1, keepdim=True) / (m_norm * a_norm)
+        rms_m = torch.sqrt(mf.pow(2).mean(-1, keepdim=True) + 1e-6)
+        feat = torch.cat([
+            _rmsnorm(mf, self.norm_m),
+            _rmsnorm(dm, self.norm_d),
+            torch.log(rel_shift + 1e-4),
+            cos,
+            torch.log(rms_m + 1e-4),
+        ], dim=-1)
+        return self.fc2(F.silu(self.fc1(feat))).squeeze(-1)
+
+
 def loopcd(m_last, m_ref, omega):
     h = m_last.float() + omega * (m_last.float() - m_ref.float())
     return (h * _rms(m_last) / _rms(h)).to(m_last.dtype)
@@ -239,6 +273,7 @@ class LoopedQwen35(nn.Module):
             Mixer(d, cfg.mixer_rank, cfg.slots, use_rem=cfg.use_rem) for _ in range(cfg.core_start, cfg.core_end)
         )
         self.halt = HaltingHead(d, cfg.halt_hidden, cfg.slots) if cfg.halt_head else None
+        self.skip = SkipGateHead(d, cfg.skip_hidden) if cfg.skip_gate else None
         if cfg.momentum:
             # pass p starts from m_{p-1} + w (m_{p-1} - m_{p-2}) (m_{-1} = the anchor), w = base + per-slot rows
             self.mom_base = nn.Parameter(torch.zeros(d))
@@ -290,10 +325,12 @@ class LoopedQwen35(nn.Module):
         save_file({k: v.detach().float().contiguous().cpu() for k, v in self.adapter_state().items()}, path)
         json.dump(dataclasses.asdict(self.cfg), open(path.rsplit(".", 1)[0] + ".json", "w"), indent=1)
 
-    def load(self, path):
+    def load(self, path, allow_missing_prefixes: tuple[str, ...] = ()):
         from safetensors.torch import load_file
         sd = load_file(path)
         missing = set(self.adapter_state()) - set(sd)
+        if allow_missing_prefixes:
+            missing = {k for k in missing if not k.startswith(allow_missing_prefixes)}
         assert not missing, f"missing {sorted(missing)[:5]}"
         self.load_state_dict(sd, strict=False)
 
@@ -349,6 +386,8 @@ class LoopedQwen35(nn.Module):
                         round(torch.sigmoid(self.halt(ms[p], ms[p - 1], min(p - 1, self.cfg.slots - 1))).mean().item(), 4)
                         for p in range(1, T_eval)
                     ]
+                if self.skip is not None:
+                    out["skip_p_mean"] = round(torch.sigmoid(self.skip(m0, anchor)).mean().item(), 4)
                 if self.has_lora:
                     m1L = self.core_with_lora(kw, anchor)
                     m1L_norm = m1L.float().norm(dim=-1).clamp_min(1e-6)
@@ -399,31 +438,38 @@ class LoopedQwen35(nn.Module):
             h = self._layer(il, h, kw)
         return kw, anchor, h
 
+    def step_pass(self, kw, anchor, ms, p, T, ckpt=False, cache=None, momentum=0.0, rem_as=None):
+        """Run a single recurrent core pass `p >= 1` given prior pass outputs `ms = [m0, ..., m_{p-1}]`."""
+        cfg, S = self.cfg, self.cfg.slots
+        total = rem_as or T
+        pi, ri = min(p - 1, S - 1), min(max(total - 1 - p, 0), S - 1)
+        prev, before = ms[-1], (ms[-2] if len(ms) >= 2 else anchor)
+        if cfg.momentum:
+            w = self.mom_base + self.mom_pass[pi]
+            start = (prev.float() + w * (prev.float() - before.float())).to(prev.dtype)
+        elif momentum:   # a float, or one weight a transition (a schedule: transition p uses momentum[p - 1])
+            mo = momentum[min(p - 1, len(momentum) - 1)] if isinstance(momentum, (list, tuple)) else momentum
+            start = loopcd(prev, before, mo) if mo else prev
+        else:
+            start = prev
+        x = self.entry(start, anchor, pi, ri)
+        for k, il in enumerate(range(cfg.core_start, cfg.core_end)):
+            x = self.mixers[k](x, start, pi, ri)
+            x = self._layer(il, x, kw, pi=pi, ri=ri, ckpt=ckpt, cache=cache)
+        return x
+
     def passes(self, kw, anchor, m0, T, ckpt=False, caches=None, momentum=0.0, rem_as=None):
         """Passes 1..T-1 from the stem: [m0, m1, ..., m_{T-1}] (the passes' own outputs, never nudged).
 
         caches: one per pass (caches[p] for pass p) when generating. momentum: a fixed over-relaxation at every
         transition (inference only, rms-matched like LoopCD); a learned one (cfg.momentum) applies by itself.
         rem_as: the total passes the slot index "remaining" assumes (default T; an exit runs as if t_max)."""
-        cfg, S = self.cfg, self.cfg.slots
-        total = rem_as or T
         ms = [m0]
         for p in range(1, T):
-            pi, ri = min(p - 1, S - 1), min(max(total - 1 - p, 0), S - 1)
-            prev, before = ms[-1], (ms[-2] if len(ms) >= 2 else anchor)
-            if cfg.momentum:
-                w = self.mom_base + self.mom_pass[pi]
-                start = (prev.float() + w * (prev.float() - before.float())).to(prev.dtype)
-            elif momentum:   # a float, or one weight a transition (a schedule: transition p uses momentum[p - 1])
-                mo = momentum[min(p - 1, len(momentum) - 1)] if isinstance(momentum, (list, tuple)) else momentum
-                start = loopcd(prev, before, mo) if mo else prev
-            else:
-                start = prev
-            x = self.entry(start, anchor, pi, ri)
-            for k, il in enumerate(range(cfg.core_start, cfg.core_end)):
-                x = self.mixers[k](x, start, pi, ri)
-                x = self._layer(il, x, kw, pi=pi, ri=ri, ckpt=ckpt, cache=caches[p] if caches else None)
-            ms.append(x)
+            ms.append(self.step_pass(
+                kw, anchor, ms, p, T, ckpt=ckpt,
+                cache=caches[p] if caches else None, momentum=momentum, rem_as=rem_as,
+            ))
         return ms
 
     def core_with_lora(self, kw, anchor, ckpt=False):
