@@ -115,6 +115,7 @@ Extra passes beat the loop's own single pass on long sums, but the control match
 
 ### Expanded Stock `Qwen3.5-9B-UD-Q4_K_XL` Baselines (`1920X + R9700`, `temp=0.6 / top-p 0.95 / top-k 20`)
 - `AIME 2025 ×4` (32K): **60.8%** (`73/120`, 46 cut)
+- `AIME 2026 ×4` (32K, unseen): **67.5%** (`81/120`, mean `25,062` tok / `24,263` think, med `26,537`, 38 cut)
 - `LiveCodeBench v6` (32K): **52.6%** (`92/175`, 82 cut)
 - `HumanEval+`: Direct **86.0%** (`141/164`) | Think **93.3%** (`153/164`, 0 cut)
 - `MBPP+`: Direct **68.3%** (`258/378`) | Think **74.1%** (`280/378`, 5 cut)
