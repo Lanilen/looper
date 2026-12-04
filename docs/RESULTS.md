@@ -94,12 +94,20 @@ Extra passes beat the loop's own single pass on long sums, but the control match
 | **`loop_T4 + halt098 + LoopCD (ω=0.15)`** | **36/48 (75.0%, +14.6 pp)** | **1,584** | **1,420 (−8.7%)** | **1,629 (−18.7%)** | **19** | **2.84 (−29%)** |
 
 #### `MATH-500-32` Think (4,096-token cap)
-| Arm | Passed | Mean Tok | Think Tok | Solved Mean | Cap-Outs | Mean Passes |
-|---|---:|---:|---:|---:|---:|---:|
-| `stock_T1` | 13/32 (40.6%) | 3,590 | 3,473 | 2,850 | 24 | 1.00 |
-| `ctrl_T1L_mixed` (matched data) | 13/32 (40.6%, +0.0 pp) | 3,422 | 3,287 | 2,438 | 22 | 1.00 |
-| `loop_T4 + LoopCD (ω=0.15)` | 16/32 (50.0%, +9.4 pp) | 3,329 | 3,151 (−9.3%) | 2,563 | 21 | 4.00 |
-| **`loop_T4 + halt098 + LoopCD (ω=0.15)`** | **17/32 (53.1%, +12.5 pp)** | **3,202** | **2,954 (−15.0%)** | **2,413** | **17 (−7)** | **3.02 (−24.5%)** |
+| Arm | Passed | Mean Tok | Think Tok | Solved Mean | Cap-Outs | Mean Passes | `T=1` Skip |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `stock_T1` | 13/32 (40.6%) | 3,590 | 3,473 | 2,850 | 24 | 1.00 | — |
+| `ctrl_T1L_mixed` (matched data) | 13/32 (40.6%, +0.0 pp) | 3,422 | 3,287 | 2,438 | 22 | 1.00 | — |
+| Stage-2 SFT polish (`halt098 + ω=0.15`) | 14/32 (43.8%, +3.2 pp) | 3,570 | 3,449 | 2,894 | 23 | 2.97 | 0.0% |
+| Stage-1 `loop_T4 + LoopCD (ω=0.15)` | 16/32 (50.0%, +9.4 pp) | 3,329 | 3,151 (−9.3%) | 2,563 | 21 | 4.00 | 0.0% |
+| Stage-1 `loop_T4 + dbl_w` (`0.01,0.02,0.04`+`0.08`) | 16/32 (50.0%, +9.4 pp) | 3,298 | 3,090 (−11.0%) | 2,500 | 19 | 4.00 | 0.0% |
+| Stage-1 zero-shot `loop_T6 + halt098 + ω=0.15` | 17/32 (53.1%, +12.5 pp) | 3,240 | 3,073 (−11.5%) | 2,484 | 20 | 4.05 | 0.0% |
+| **Stage-1 + `SkipGate (0.70/0.95)` + `halt098 + ω=0.15`** | **16/32 (50.0%, +9.4 pp)** | 3,418 | 3,243 | 2,741 | 20 | **2.31 (−42%)** | **49.8%** |
+| **Stage-1 `loop_T4 + halt098 + LoopCD (ω=0.15)`** | **17/32 (53.1%, +12.5 pp)** | **3,202** | **2,954 (−15.0%)** | **2,413** | **17 (−7)** | **3.02 (−24.5%)** | 0.0% |
+
+#### Frozen Stage-1 + Native Pass-0 `SkipGateHead` (`stage1_champion_skip/adapter-200.safetensors`, `--skip-only`)
+- Trained in 18 min on frozen Stage-1 weights (`coda_lora=True` `T=1` labels; 100% bit-exact Stage-1 core/LoRA/halt weights): **`SkipGateHead AUROC = 0.8986`** on `130,564` held-out tokens (`skip=0.95`: `44.3%` skipped, `mean_T=2.42`, `+0.00037` nats; `skip=0.70`: `65.7%` skipped, `mean_T=1.985`, `+0.00215` nats).
+- See [METHODOLOGY.md](file:///srv/work/src/looper/docs/METHODOLOGY.md) for the complete final looper recipe, static-CE trap diagnosis, and Pantheon / `llama.cpp` integration handoff.
 
 #### Coding sanity checks (`HumanEvalFix`)
 - **`HumanEvalFix Direct` (164 items, `temp=0.6`, 1 sample):** `stock_T1` `90/164 (54.9%, 135 tok)`, `ctrl_T1L` `87/164 (53.0%, 142 tok)`, `loop_T2` `86/164 (52.4%, 123 tok)`, `loop_T3` `87/164 (53.0%, 119 tok)`, `loop_T4` `89/164 (54.3%, 125 tok)`, `loop_T4_halt050` `92/164 (56.1%, 125 tok, passes 2.00 — uncalibrated threshold 0.50 exits all tokens at T=2)`.
