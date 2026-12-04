@@ -655,8 +655,11 @@ def cmd_run(a):
             else:
                 lm = LoopedQwen35(base, LoopConfig.for_model(bb.n_layers, interval=bb.macro_block_size)).to("cuda").eval()
             omega = a.omega
-            if isinstance(omega, str) and not omega.startswith("aitken"):
-                omega = float(omega)
+            if isinstance(omega, str) and not omega.startswith(("aitken", "step:")):
+                if "," in omega:
+                    omega = [float(x) for x in omega.split(",")]
+                else:
+                    omega = float(omega)
             if isinstance(a.momentum, str) and "," in a.momentum:
                 mom = [float(x) for x in a.momentum.split(",")]
             else:

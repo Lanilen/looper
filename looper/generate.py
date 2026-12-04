@@ -19,9 +19,24 @@ def _prompt_ids(tok, item, thinking):
 
 
 def _nudged(ms, p, omega, anchor=None):
-    """The readout at pass p (ms index), LoopCD-nudged. omega: a float, or "aitken:MAX": per token the extrapolation
-    the observed convergence ratio implies, r = |m_p - m_p-1| / |m_p-1 - m_p-2|, omega = r / (1 - r) (the geometric
-    tail left after the last step) clamped to [0, MAX]; no nudge where p < 2."""
+    """The readout at pass p (ms index), LoopCD-nudged.
+    omega supports:
+      - float: fixed LoopCD factor on all tokens
+      - list/tuple of floats: per-exit-pass schedule (pass p >= 1 uses omega[min(p-1, len-1)], e.g. 0.0,0.05,0.15
+        keeps omega=0 for tokens that already settled at T=2 and ramps only for deeper unresolved tokens)
+      - "step:MAX:REF": per-token relative-step-gated omega = clamp(MAX * (||m_p - m_{p-1}|| / ||m_p||) / REF, 0, MAX),
+        keeping omega near 0 for already-settled tokens without Aitken's small/small ratio saturation
+      - "aitken:MAX": per-token contraction extrapolation r/(1-r) clamped to [0, MAX]; no nudge where p < 2."""
+    if isinstance(omega, (list, tuple)):
+        w = omega[min(max(p - 1, 0), len(omega) - 1)] if omega else 0.0
+        return loopcd(ms[p], ms[p - 1], w) if w else ms[p]
+    if isinstance(omega, str) and omega.startswith("step:"):
+        parts = omega.split(":")
+        mx = float(parts[1])
+        ref = float(parts[2]) if len(parts) > 2 else 0.05
+        rel = (ms[p].float() - ms[p - 1].float()).norm(dim=-1, keepdim=True) / ms[p].float().norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        w = (mx * (rel / max(ref, 1e-6))).clamp(0.0, mx)
+        return loopcd(ms[p], ms[p - 1], w)
     if isinstance(omega, str) and omega.startswith("aitken"):
         if p < 2:
             return ms[p]
