@@ -359,6 +359,7 @@ def main():
     ap.add_argument("--lam-halt", type=float, default=0.5, help="BCE loss weight for HaltingHead")
     ap.add_argument("--halt-eps", type=float, default=0.05, help="CE tolerance (nats) for oracle 'settled at pass p' halting label")
     ap.add_argument("--skip-gate", action="store_true", help="add Pass-0 T=1 SkipGateHead (trained detached with coda_lora=True labels under --anytime)")
+    ap.add_argument("--skip-only", action="store_true", help="freeze all loop/LoRA/halt weights and train ONLY SkipGateHead (fast no-grad backbone, preserves Stage-1 weights bit-for-bit)")
     ap.add_argument("--skip-hidden", type=int, default=64, help="hidden width of SkipGateHead bottleneck")
     ap.add_argument("--lam-skip", type=float, default=1.0, help="BCE loss weight for SkipGateHead")
     ap.add_argument("--skip-lr", type=float, default=1.5e-3, help="learning rate for SkipGateHead")
@@ -390,8 +391,12 @@ def main():
         raise SystemExit("--control requires LoRA; cannot combine with --no-lora")
     if a.halt_head and not a.anytime:
         raise SystemExit("--halt-head requires --anytime (needs per-pass targets to supervise halting)")
-    if a.skip_gate and not a.anytime:
-        raise SystemExit("--skip-gate requires --anytime (needs final-pass targets to supervise T=1 skip)")
+    if a.skip_only:
+        a.skip_gate = True
+        if not a.init_adapter:
+            raise SystemExit("--skip-only requires --init-adapter")
+    if a.skip_gate and not (a.anytime or a.skip_only):
+        raise SystemExit("--skip-gate requires --anytime (or --skip-only)")
 
     from transformers import AutoTokenizer
     from looper.backbones import load_base_model, detect_backbone, resolve_special_tokens
@@ -509,7 +514,10 @@ def main():
     halt_params = halt_wd + halt_nowd
     skip_params = skip_wd + skip_nowd
 
-    if a.freeze_lora_steps > 0 and lm.has_lora and not a.control:
+    if a.skip_only:
+        for k, p in params.items():
+            p.requires_grad_(k.startswith("skip."))
+    elif a.freeze_lora_steps > 0 and lm.has_lora and not a.control:
         lm.set_lora_requires_grad(False)
 
     stop_token_id = sp_toks["think_end_id"] if a.lam_stop > 0.0 else None
@@ -675,7 +683,35 @@ def main():
                         del t_norm
 
                 sup_kl_w = 0.5 * a.lam_kl   # matches upstream train_loop.py (0.5 * lam_kl on supervised answer tail)
-                if a.control:
+                if a.skip_only:
+                    # Frozen-adapter SkipGateHead training: zero backbone backward, bit-exact Stage-1 weights!
+                    with torch.no_grad():
+                        ms = lm.passes(kw, anchor, m0, a.t_max)
+                        s0_norm, _ = lm.coda(kw, m0, lora=True)
+                        sf_norm, _ = lm.coda(kw, ms[-1], lora=True)
+                        s0_ans, sf_ans = s0_norm[ce_mask], sf_norm[ce_mask]
+                        c0_p, p0_p, cf_p, pf_p = [], [], [], []
+                        for i in range(0, len(s0_ans), CHUNK):
+                            lg0 = lm.base.lm_head(s0_ans[i:i + CHUNK]).float()
+                            lgf = lm.base.lm_head(sf_ans[i:i + CHUNK]).float()
+                            c0_p.append(F.cross_entropy(lg0, tg_ans[i:i + CHUNK], reduction="none"))
+                            p0_p.append(lg0.argmax(-1))
+                            cf_p.append(F.cross_entropy(lgf, tg_ans[i:i + CHUNK], reduction="none"))
+                            pf_p.append(lgf.argmax(-1))
+                        ce_t1, pr_t1 = torch.cat(c0_p), torch.cat(p0_p)
+                        ce_fin, pr_fin = torch.cat(cf_p), torch.cat(pf_p)
+                        y_skip = ((pr_t1 == pr_fin) & (ce_t1 <= ce_fin + a.halt_eps)).float()
+                        ce_fin_mean = ce_fin.mean().item()
+                        del ms, s0_norm, sf_norm, s0_ans, sf_ans, c0_p, p0_p, cf_p, pf_p, ce_t1, pr_t1, ce_fin, pr_fin
+                    s_lg = lm.skip(m0.detach(), anchor.detach())[ce_mask]
+                    s_loss = F.binary_cross_entropy_with_logits(s_lg, y_skip)
+                    (a.lam_skip * s_loss * share).backward()
+                    stats["ce"] += ce_fin_mean * share
+                    stats["skip"] += s_loss.item() * share
+                    sup_weight_sum += share
+                    skip_weight_sum += share
+                    del s_lg, s_loss, y_skip, kw, anchor, m0
+                elif a.control:
                     s_norm, _ = lm.coda(kw, lm.core_with_lora(kw, anchor, ckpt=True), lora=True, ckpt=True)
                     ce, kl = chunked_supervised_losses(
                         lm, s_norm[ce_mask], tg_ans, kl_in_ans if need_kl else None, t_v, t_i,
