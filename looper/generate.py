@@ -266,8 +266,8 @@ def _sample(logits, temp, top_p, top_k, gen):
 
 @torch.no_grad()
 def generate(lm, tok, items, mode="loop", T=1, omega=0.0, thinking=True, max_new=4096, batch=16,
-             temp=0.6, top_p=0.95, top_k=20, seed=0, device="cuda", log=None, momentum=0.0,
-             exit_tau=None, halt_thr=None, skip_thr=None, skip_thr_think=None, stats=None):
+             temp=0.6, top_p=0.95, top_k=20, presence_penalty=0.0, seed=0, device="cuda", log=None,
+             momentum=0.0, exit_tau=None, halt_thr=None, skip_thr=None, skip_thr_think=None, stats=None):
     lm.eval()
     sp = resolve_special_tokens(tok)
     end = sp["stop_id"]
@@ -294,10 +294,23 @@ def generate(lm, tok, items, mode="loop", T=1, omega=0.0, thinking=True, max_new
         logits = _forward(lm, ids, mask, pos, caches, mode, T, omega, momentum, exit_tau, None,
                           is_prefill=True, think_mask=None, halt_thr=halt_thr,
                           skip_thr=skip_thr, skip_thr_think=skip_thr_think)
+        seen = (
+            torch.zeros((B, logits.shape[-1]), dtype=torch.bool, device=device)
+            if presence_penalty != 0.0
+            else None
+        )
+        batch_arange = torch.arange(B, device=device) if seen is not None else None
         last_pos = pos[:, -1]
         for step in range(max_new):
-            nxt = _sample(logits, temp, top_p, top_k, gen)
+            step_logits = (
+                logits - seen.to(logits.dtype) * float(presence_penalty)
+                if seen is not None
+                else logits
+            )
+            nxt = _sample(step_logits, temp, top_p, top_k, gen)
             nxt = torch.where(done, torch.full_like(nxt, pad), nxt)
+            if seen is not None:
+                seen[batch_arange, nxt] |= ~done
             for b in range(B):
                 if not done[b]:
                     outs[b].append(int(nxt[b]))

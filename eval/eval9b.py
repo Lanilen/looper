@@ -587,7 +587,7 @@ def enforce_quarantine(set_: str, out_path: str):
 
 
 def post_completion(port: int, prompt: str, max_tokens: int, temp: float, top_p: float, top_k: int, seed: int,
-                    stop_tok: str = "<|im_end|>") -> dict:
+                    stop_tok: str = "<|im_end|>", presence_penalty: float = 0.0) -> dict:
     body = {
         "prompt": prompt,
         "n_predict": max_tokens,
@@ -598,6 +598,9 @@ def post_completion(port: int, prompt: str, max_tokens: int, temp: float, top_p:
         "stop": [stop_tok],
         "cache_prompt": False,
     }
+    if presence_penalty != 0.0:
+        body["presence_penalty"] = float(presence_penalty)
+        body["penalty_last_n"] = -1
     req = urllib.request.Request(
         f"http://127.0.0.1:{port}/completion",
         json.dumps(body).encode("utf-8"),
@@ -649,7 +652,10 @@ def cmd_run(a):
                     p["messages"], add_generation_prompt=True, enable_thinking=thinking, tokenize=False
                 )
                 ts = time.time()
-                resp = post_completion(a.port, prompt_str, a.max_tokens, a.temp, a.top_p, a.top_k, 1000 * s + i, stop_tok=stop_str)
+                resp = post_completion(
+                    a.port, prompt_str, a.max_tokens, a.temp, a.top_p, a.top_k, 1000 * s + i,
+                    stop_tok=stop_str, presence_penalty=a.presence_penalty,
+                )
                 raw = resp.get("content") or ""
                 stop_type = resp.get("stop_type", "")
                 finish = "length" if (resp.get("stopped_limit") or stop_type == "limit") else "stop"
@@ -743,6 +749,7 @@ def cmd_run(a):
                     res = generate(
                         lm, tok, items_c, mode=a.hf_mode, T=a.T,
                         max_new=a.max_tokens, batch=len(items_c), temp=a.temp, top_p=a.top_p, top_k=a.top_k,
+                        presence_penalty=a.presence_penalty,
                         seed=1000 * s + chunk[0][0], thinking=thinking, omega=omega, momentum=mom,
                         exit_tau=a.exit_tau, halt_thr=a.halt_thr,
                         skip_thr=a.skip_thr, skip_thr_think=a.skip_thr_think, stats=gen_stats,
@@ -867,6 +874,7 @@ def main():
     ap.add_argument("--temp", type=float, default=0.6)
     ap.add_argument("--top-p", type=float, default=0.95)
     ap.add_argument("--top-k", type=int, default=20)
+    ap.add_argument("--presence-penalty", type=float, default=0.0, help="Flat logit penalty on generated tokens already seen (e.g. 1.5 per Qwen3.5 card)")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--stop-tok", default="", help="override stop/EOS token string (auto-detected if empty)")
