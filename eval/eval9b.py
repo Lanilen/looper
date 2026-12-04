@@ -91,7 +91,15 @@ def lcb_private(s: str):
         return json.loads(_NoClasses(io.BytesIO(raw)).load())
 
 
-def load_benchmark(set_: str, eval_root: str, gpqa_path: str, mode: str, mmlu_slice: int = 500) -> list[dict]:
+def load_benchmark(
+    set_: str,
+    eval_root: str,
+    gpqa_path: str,
+    mode: str,
+    mmlu_slice: int = 500,
+    lb_length: str = "all",
+    lb_max_ctx_chars: int = 0,
+) -> list[dict]:
     import pyarrow.parquet as pq
     mtmpl = MATH_DIRECT if mode == "direct" else MATH_THINK
 
@@ -281,6 +289,41 @@ def load_benchmark(set_: str, eval_root: str, gpqa_path: str, mode: str, mmlu_sl
                 })
         return out
 
+    if set_ == "longbench_v2":
+        rows = json.load(open(f"{eval_root}/longbench_v2/data.json", encoding="utf-8"))
+        allowed = None
+        if lb_length == "short_medium":
+            allowed = {"short", "medium"}
+        elif lb_length in ("short", "medium", "long"):
+            allowed = {lb_length}
+        out = []
+        for r in rows:
+            if allowed is not None and r.get("length") not in allowed:
+                continue
+            ctx = r.get("context") or ""
+            if lb_max_ctx_chars > 0 and len(ctx) > lb_max_ctx_chars:
+                half = lb_max_ctx_chars // 2
+                ctx = ctx[:half] + "\n...\n" + ctx[-half:]
+            opts = (
+                f"A. {r['choice_A']}\n"
+                f"B. {r['choice_B']}\n"
+                f"C. {r['choice_C']}\n"
+                f"D. {r['choice_D']}"
+            )
+            q = (r.get("question") or "").strip()
+            if mode == "direct":
+                instr = "Based only on the text above, put the letter of the correct choice (A, B, C, or D) inside \\boxed{}."
+            else:
+                instr = "Based on the text above, reason carefully step by step and put the letter of the correct choice (A, B, C, or D) inside \\boxed{}."
+            user = f"Please read the following text and answer the question below.\n\n<text>\n{ctx}\n</text>\n\nQuestion: {q}\n\n{opts}\n\n{instr}"
+            out.append({
+                "id": f"lbv2-{r['_id']}",
+                "messages": [{"role": "user", "content": user}],
+                "answer": str(r["answer"]).strip().upper(),
+                "difficulty": f"{r.get('length','?')}/{r.get('difficulty','?')}/{r.get('domain','?')}",
+            })
+        return out
+
     raise ValueError(f"unknown benchmark set: {set_}")
 
 
@@ -442,6 +485,11 @@ def grade_one_task(args: tuple[str, dict, dict]) -> tuple[bool, str]:
         want = prob["answer"]
         return (got == want), f"got={got},want={want}"
 
+    if set_ == "longbench_v2":
+        got = extract_mcq_letter(content, reasoning, "ABCD")
+        want = prob["answer"]
+        return (got == want), f"got={got},want={want}"
+
     if set_ == "gpqa":
         got = rec.get("pred_letter") or extract_mcq_letter(content, reasoning, "ABCD")
         want = prob["answer"]
@@ -560,7 +608,9 @@ def post_completion(port: int, prompt: str, max_tokens: int, temp: float, top_p:
 
 def cmd_run(a):
     enforce_quarantine(a.set, a.out)
-    probs = load_benchmark(a.set, a.eval_root, a.gpqa, a.mode, a.mmlu_slice)
+    probs = load_benchmark(
+        a.set, a.eval_root, a.gpqa, a.mode, a.mmlu_slice, a.lb_length, a.lb_max_ctx_chars
+    )
     if a.limit > 0:
         probs = probs[:a.limit]
 
@@ -739,7 +789,12 @@ def cmd_run(a):
 
 def cmd_grade(a):
     enforce_quarantine(a.set, a.out)
-    probs = {p["id"]: p for p in load_benchmark(a.set, a.eval_root, a.gpqa, a.mode, a.mmlu_slice)}
+    probs = {
+        p["id"]: p
+        for p in load_benchmark(
+            a.set, a.eval_root, a.gpqa, a.mode, a.mmlu_slice, a.lb_length, a.lb_max_ctx_chars
+        )
+    }
     recs = [json.loads(l) for l in open(a.out)]
     outp = a.out.replace(".jsonl", "") + ".graded.jsonl"
 
@@ -785,12 +840,14 @@ def main():
     ap.add_argument("files", nargs="*")
     ap.add_argument("--set", choices=[
         "aime24", "aime25", "aime26", "math500", "gsm8k", "lcb",
-        "humanevalp", "mbppp", "humanevalfix", "mmlu_pro", "gpqa",
+        "humanevalp", "mbppp", "humanevalfix", "mmlu_pro", "gpqa", "longbench_v2",
     ])
     ap.add_argument("--eval-root", default="/mnt/md0/evals")
     ap.add_argument("--gpqa", default="/mnt/md0/evals-quarantine/gpqa/gpqa_diamond.csv")
     ap.add_argument("--mode", choices=["think", "direct"], default="think")
     ap.add_argument("--mmlu-slice", type=int, default=500)
+    ap.add_argument("--lb-length", choices=["all", "short", "medium", "long", "short_medium"], default="all")
+    ap.add_argument("--lb-max-ctx-chars", type=int, default=0, help="Middle-truncate LongBench-v2 context to this many chars (0=no truncation)")
     ap.add_argument("--backend", choices=["server", "hf"], default="server")
     ap.add_argument("--port", type=int, default=8099)
     ap.add_argument("--model", default="/mnt/md0/models/qwen3.5-9b")
