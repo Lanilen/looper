@@ -364,7 +364,9 @@ def main():
     ap.add_argument("--lam-skip", type=float, default=1.0, help="BCE loss weight for SkipGateHead")
     ap.add_argument("--skip-lr", type=float, default=1.5e-3, help="learning rate for SkipGateHead")
     ap.add_argument("--shared-gdn", action="store_true", help="enable Single Committed GDN State across passes (trains with parallel skip-dropout for exact B=1 T=1 skipping)")
-    ap.add_argument("--skip-drop-max", type=float, default=-1.0, help="max token skip-dropout prob during --shared-gdn training (-1 = 0.50 if --shared-gdn else 0.0)")
+    ap.add_argument("--skip-drop-max", type=float, default=-1.0, help="max token skip-dropout prob during --shared-gdn training (-1 = 0.35 if --shared-gdn else 0.0)")
+    ap.add_argument("--skip-drop-frac", type=float, default=0.40, help="fraction of supervised microbatches applying skip-dropout (keep >=0.50 pure un-skipped)")
+    ap.add_argument("--skip-drop-ce", type=float, default=0.25, help="only skip-drop easy tokens with stock Pass-0 CE < threshold (0 = uniform across all tokens)")
     # Stage-2 polish & watchdog
     ap.add_argument("--init-adapter", default="", help="optional Stage-1 adapter .safetensors to initialize weights from (inherits its .json cfg)")
     ap.add_argument("--patience", type=int, default=0, help="watchdog: early-stop if held-out val CE fails to improve for N evals (0=off)")
@@ -399,7 +401,7 @@ def main():
             raise SystemExit("--skip-only requires --init-adapter")
     if a.skip_gate and not (a.anytime or a.skip_only):
         raise SystemExit("--skip-gate requires --anytime (or --skip-only)")
-    eff_skip_drop = (0.50 if (a.shared_gdn and not a.skip_only) else 0.0) if a.skip_drop_max < 0 else float(a.skip_drop_max)
+    eff_skip_drop = (0.35 if (a.shared_gdn and not a.skip_only) else 0.0) if a.skip_drop_max < 0 else float(a.skip_drop_max)
 
     from transformers import AutoTokenizer
     from looper.backbones import load_base_model, detect_backbone, resolve_special_tokens
@@ -665,15 +667,17 @@ def main():
                     kw, anchor, m0 = lm.stem(x)
                     t_v = t_i = t_stop_lp = None
                     ce0 = None
+                    ce0_tok = None
                     if need_kl or a.anytime:
                         t_norm, _ = lm.coda(kw, m0, lora=False)
                         if a.anytime:
                             t_ans = t_norm[ce_mask]
-                            ce0_sum = 0.0
+                            ce0_parts = []
                             for i in range(0, len(t_ans), CHUNK):
                                 lg = lm.base.lm_head(t_ans[i:i + CHUNK]).float()
-                                ce0_sum += F.cross_entropy(lg, tg_ans[i:i + CHUNK], reduction="sum").item()
-                            ce0 = torch.tensor(ce0_sum / max(1, len(t_ans)), device=dev, dtype=torch.float32)
+                                ce0_parts.append(F.cross_entropy(lg, tg_ans[i:i + CHUNK], reduction="none"))
+                            ce0_tok = torch.cat(ce0_parts) if ce0_parts else tg_ans.new_empty(0, dtype=torch.float32)
+                            ce0 = ce0_tok.mean() if ce0_tok.numel() else torch.zeros((), device=dev, dtype=torch.float32)
                         if need_kl:
                             t_kl = t_norm[kl_mask]
                             tops = []
@@ -735,9 +739,16 @@ def main():
                     if dev == "cuda" and x.shape[1] >= 2048 and torch.cuda.memory_reserved() > 28 * 2**30:
                         torch.cuda.empty_cache()
                     skip_mask = None
-                    if eff_skip_drop > 0.0 and rng.random() < 0.75:
+                    if eff_skip_drop > 0.0 and rng.random() < a.skip_drop_frac:
                         p_skip = rng.uniform(0.05, eff_skip_drop)
-                        sm = (torch.rand(ce_mask.shape, device=dev) < p_skip) & ce_mask
+                        elig = ce_mask.clone()
+                        if a.skip_drop_ce > 0.0 and ce0_tok is not None and ce0_tok.numel():
+                            easy_2d = torch.zeros_like(ce_mask)
+                            easy_2d[ce_mask] = ce0_tok < a.skip_drop_ce
+                            elig &= easy_2d
+                        if stop_token_id is not None:
+                            elig &= (tgt != stop_token_id)
+                        sm = (torch.rand(ce_mask.shape, device=dev) < p_skip) & elig
                         if bool(sm.any()) and bool((ce_mask & (~sm)).any()):
                             skip_mask = sm
                     ms = lm.passes(kw, anchor, m0, T, ckpt=True, skip_mask=skip_mask)
