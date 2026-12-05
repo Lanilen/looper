@@ -363,6 +363,8 @@ def main():
     ap.add_argument("--skip-hidden", type=int, default=64, help="hidden width of SkipGateHead bottleneck")
     ap.add_argument("--lam-skip", type=float, default=1.0, help="BCE loss weight for SkipGateHead")
     ap.add_argument("--skip-lr", type=float, default=1.5e-3, help="learning rate for SkipGateHead")
+    ap.add_argument("--shared-gdn", action="store_true", help="enable Single Committed GDN State across passes (trains with parallel skip-dropout for exact B=1 T=1 skipping)")
+    ap.add_argument("--skip-drop-max", type=float, default=-1.0, help="max token skip-dropout prob during --shared-gdn training (-1 = 0.50 if --shared-gdn else 0.0)")
     # Stage-2 polish & watchdog
     ap.add_argument("--init-adapter", default="", help="optional Stage-1 adapter .safetensors to initialize weights from (inherits its .json cfg)")
     ap.add_argument("--patience", type=int, default=0, help="watchdog: early-stop if held-out val CE fails to improve for N evals (0=off)")
@@ -397,6 +399,7 @@ def main():
             raise SystemExit("--skip-only requires --init-adapter")
     if a.skip_gate and not (a.anytime or a.skip_only):
         raise SystemExit("--skip-gate requires --anytime (or --skip-only)")
+    eff_skip_drop = (0.50 if (a.shared_gdn and not a.skip_only) else 0.0) if a.skip_drop_max < 0 else float(a.skip_drop_max)
 
     from transformers import AutoTokenizer
     from looper.backbones import load_base_model, detect_backbone, resolve_special_tokens
@@ -417,13 +420,15 @@ def main():
         if a.halt_head:
             cfg.halt_head = True
             cfg.halt_hidden = a.halt_hidden
+        if a.shared_gdn:
+            cfg.shared_gdn = True
         if a.t_max != cfg.t_max:
             cfg.t_max = a.t_max
     else:
         cfg_kw = {
             "t_max": a.t_max, "momentum": a.momentum,
             "use_rem": not a.no_rem, "halt_head": a.halt_head, "halt_hidden": a.halt_hidden,
-            "skip_gate": a.skip_gate, "skip_hidden": a.skip_hidden,
+            "skip_gate": a.skip_gate, "skip_hidden": a.skip_hidden, "shared_gdn": a.shared_gdn,
         }
         if a.coda_lora_layers is not None:
             cfg_kw["coda_lora_layers"] = a.coda_lora_layers
@@ -729,7 +734,14 @@ def main():
                     # then propagate exact accumulated dL/d(ms[1:]) through lm.passes in one call.
                     if dev == "cuda" and x.shape[1] >= 2048 and torch.cuda.memory_reserved() > 28 * 2**30:
                         torch.cuda.empty_cache()
-                    ms = lm.passes(kw, anchor, m0, T, ckpt=True)
+                    skip_mask = None
+                    if eff_skip_drop > 0.0 and rng.random() < 0.75:
+                        p_skip = rng.uniform(0.05, eff_skip_drop)
+                        sm = (torch.rand(ce_mask.shape, device=dev) < p_skip) & ce_mask
+                        if bool(sm.any()) and bool((ce_mask & (~sm)).any()):
+                            skip_mask = sm
+                    ms = lm.passes(kw, anchor, m0, T, ckpt=True, skip_mask=skip_mask)
+                    keep_ans = (~skip_mask)[ce_mask] if skip_mask is not None else None
                     prev, ces = ce0, []
                     need_halt = (lm.halt is not None and T >= 3 and a.lam_halt > 0.0)
                     need_skip = (lm.skip is not None and T >= 2 and a.lam_skip > 0.0)
@@ -763,13 +775,17 @@ def main():
                         del s_norm, ce_p, kl_p, loss_p, mp_leaf
                     if need_halt:
                         # Detached self-supervised halting head: predict whether pass p_ already settled to final pass
+                        # Mask strictly to non-skipped positions (keep_ans) when skip-dropout is active!
                         ce_fin, pr_fin = tok_ces[-1], tok_preds[-1]
                         h_loss = torch.zeros((), device=dev, dtype=torch.float32)
                         for p_ in range(1, T - 1):
                             y_exit = ((tok_preds[p_ - 1] == pr_fin) & (tok_ces[p_ - 1] <= ce_fin + a.halt_eps)).float()
                             pi = min(p_ - 1, cfg.slots - 1)
                             h_lg = lm.halt(ms[p_].detach(), ms[p_ - 1].detach(), pi)[ce_mask]
-                            h_loss = h_loss + F.binary_cross_entropy_with_logits(h_lg, y_exit) / (T - 2)
+                            if keep_ans is not None:
+                                h_lg, y_exit = h_lg[keep_ans], y_exit[keep_ans]
+                            if h_lg.numel() > 0:
+                                h_loss = h_loss + F.binary_cross_entropy_with_logits(h_lg, y_exit) / (T - 2)
                         (a.lam_halt * h_loss * share).backward()
                         stats["halt"] += h_loss.item() * share
                         halt_weight_sum += share
@@ -790,11 +806,15 @@ def main():
                             y_skip = ((pr_t1 == pr_fin) & (ce_t1 <= ce_fin + a.halt_eps)).float()
                             del s0_norm, s0_ans, c0_parts, p0_parts, ce_t1, pr_t1
                         s_lg = lm.skip(m0.detach(), anchor.detach())[ce_mask]
-                        s_loss = F.binary_cross_entropy_with_logits(s_lg, y_skip)
-                        (a.lam_skip * s_loss * share).backward()
-                        stats["skip"] += s_loss.item() * share
-                        skip_weight_sum += share
-                        del s_lg, s_loss, y_skip
+                        if keep_ans is not None:
+                            s_lg, y_skip = s_lg[keep_ans], y_skip[keep_ans]
+                        if s_lg.numel() > 0:
+                            s_loss = F.binary_cross_entropy_with_logits(s_lg, y_skip)
+                            (a.lam_skip * s_loss * share).backward()
+                            stats["skip"] += s_loss.item() * share
+                            skip_weight_sum += share
+                            del s_loss
+                        del s_lg, y_skip
                     torch.autograd.backward(ms[1:], ms_grads)
                     stats.setdefault("ce_d", []).append([round(ce0.item(), 4)] + ces)
                     stats["ce"] += ce_val * share

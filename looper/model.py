@@ -45,6 +45,7 @@ class LoopConfig:
     halt_hidden: int = 64       # bottleneck width for HaltingHead
     skip_gate: bool = False     # learned pass-0 T=1 skip gate on (m0, anchor) — zero extra core layers
     skip_hidden: int = 64       # bottleneck width for SkipGateHead
+    shared_gdn: bool = False    # Single Committed GDN State across passes (trained with skip-dropout; B=1 exact!)
 
     @property
     def slots(self) -> int:
@@ -82,11 +83,12 @@ class LoopConfig:
 
 
 class _Ctx:
-    """Which pass the core's LoRA serves (None: off) and whether the coda's LoRA is on."""
+    """Which pass the core's LoRA serves (None: off), whether coda's LoRA is on, and optional per-token mask."""
     def __init__(self):
         self.pi = None
         self.ri = None
         self.coda = False
+        self.token_mask = None
 
 
 def _rms(x, eps=1e-6):
@@ -126,7 +128,10 @@ class LoRALinear(nn.Module):
             if self.use_rem:
                 gate = gate + self.rem_delta[c.ri]
             r = F.linear(x.float(), self.lora_a) * gate
-        return y + (self.scale * F.linear(r, self.lora_b)).to(y.dtype)
+        delta = self.scale * F.linear(r, self.lora_b)
+        if not self.coda and c.token_mask is not None:
+            delta = delta * c.token_mask
+        return y + delta.to(y.dtype)
 
 
 class WorkspaceEntry(nn.Module):
@@ -416,15 +421,16 @@ class LoopedQwen35(nn.Module):
         """Embeddings and per-layer arguments via the detected BackboneAdapter (no cache)."""
         return self.backbone.prepare_train(input_ids)
 
-    def _layer(self, il, h, kw, pi=None, ri=None, coda=False, ckpt=False, cache=None):
+    def _layer(self, il, h, kw, pi=None, ri=None, coda=False, ckpt=False, cache=None, token_mask=None):
         def run(x):
             c = self.ctx
-            c.pi, c.ri, c.coda = pi, ri, coda
+            c.pi, c.ri, c.coda, c.token_mask = pi, ri, coda, token_mask
             try:
                 return self.backbone.call_layer(il, x, kw, cache=cache)
             finally:
                 c.pi = c.ri = None
                 c.coda = False
+                c.token_mask = None
 
         return checkpoint(run, h, use_reentrant=False) if ckpt else run(h)
 
@@ -438,8 +444,13 @@ class LoopedQwen35(nn.Module):
             h = self._layer(il, h, kw)
         return kw, anchor, h
 
-    def step_pass(self, kw, anchor, ms, p, T, ckpt=False, cache=None, momentum=0.0, rem_as=None):
-        """Run a single recurrent core pass `p >= 1` given prior pass outputs `ms = [m0, ..., m_{p-1}]`."""
+    def step_pass(self, kw, anchor, ms, p, T, ckpt=False, cache=None, momentum=0.0, rem_as=None, skip_mask=None):
+        """Run a single recurrent core pass `p >= 1` given prior pass outputs `ms = [m0, ..., m_{p-1}]`.
+
+        If `skip_mask` (`(B, L)` bool) is provided (parallel skip-dropout training for `shared_gdn=True`),
+        positions with `skip_mask == True` bypass `WorkspaceEntry`, `Mixer`, and core `PassLoRA` so they
+        execute exact Pass-0 updates inside the shared chunked GDN stream.
+        """
         cfg, S = self.cfg, self.cfg.slots
         total = rem_as or T
         pi, ri = min(p - 1, S - 1), min(max(total - 1 - p, 0), S - 1)
@@ -453,22 +464,29 @@ class LoopedQwen35(nn.Module):
         else:
             start = prev
         x = self.entry(start, anchor, pi, ri)
+        tok_mask = None
+        if skip_mask is not None:
+            sm = skip_mask.unsqueeze(-1)
+            x = torch.where(sm, anchor, x)
+            tok_mask = (~sm).to(torch.float32)
         for k, il in enumerate(range(cfg.core_start, cfg.core_end)):
-            x = self.mixers[k](x, start, pi, ri)
-            x = self._layer(il, x, kw, pi=pi, ri=ri, ckpt=ckpt, cache=cache)
+            xm = self.mixers[k](x, start, pi, ri)
+            x = torch.where(sm, x, xm) if skip_mask is not None else xm
+            x = self._layer(il, x, kw, pi=pi, ri=ri, ckpt=ckpt, cache=cache, token_mask=tok_mask)
         return x
 
-    def passes(self, kw, anchor, m0, T, ckpt=False, caches=None, momentum=0.0, rem_as=None):
+    def passes(self, kw, anchor, m0, T, ckpt=False, caches=None, momentum=0.0, rem_as=None, skip_mask=None):
         """Passes 1..T-1 from the stem: [m0, m1, ..., m_{T-1}] (the passes' own outputs, never nudged).
 
         caches: one per pass (caches[p] for pass p) when generating. momentum: a fixed over-relaxation at every
         transition (inference only, rms-matched like LoopCD); a learned one (cfg.momentum) applies by itself.
-        rem_as: the total passes the slot index "remaining" assumes (default T; an exit runs as if t_max)."""
+        rem_as: the total passes the slot index "remaining" assumes (default T; an exit runs as if t_max).
+        skip_mask: optional `(B, L)` bool mask for parallel skip-dropout (`shared_gdn=True`)."""
         ms = [m0]
         for p in range(1, T):
             ms.append(self.step_pass(
                 kw, anchor, ms, p, T, ckpt=ckpt,
-                cache=caches[p] if caches else None, momentum=momentum, rem_as=rem_as,
+                cache=caches[p] if caches else None, momentum=momentum, rem_as=rem_as, skip_mask=skip_mask,
             ))
         return ms
 

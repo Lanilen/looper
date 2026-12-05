@@ -68,6 +68,174 @@ def _is_kv_layer(layer) -> bool:
 
 
 @torch.no_grad()
+def _copy_state_dict_or_tensor(src, dst):
+    """Copy GDN conv/recurrent state (either dict[int, Tensor|None] or bare Tensor) in-place or by clone."""
+    if isinstance(src, dict) and isinstance(dst, dict):
+        for k, v in src.items():
+            if v is None:
+                continue
+            if k in dst and dst[k] is not None:
+                dst[k].copy_(v)
+            else:
+                dst[k] = v.clone()
+    elif src is not None and dst is not None:
+        dst.copy_(src)
+
+
+@torch.no_grad()
+def snapshot_gdn_states(cache, core_start: int, core_end: int) -> dict[int, tuple]:
+    """Snapshot `(conv_states, recurrent_states)` for all GDN linear layers in `[core_start, core_end)`."""
+    snap: dict[int, tuple] = {}
+    layers = getattr(cache, "layers", None)
+    if layers is None:
+        return snap
+    for il in range(core_start, min(core_end, len(layers))):
+        ls = layers[il]
+        if not _is_linear_layer(ls):
+            continue
+        cs = ({k: (v.clone() if v is not None else None) for k, v in ls.conv_states.items()}
+              if isinstance(ls.conv_states, dict)
+              else (ls.conv_states.clone() if ls.conv_states is not None else None))
+        rs = ({k: (v.clone() if v is not None else None) for k, v in ls.recurrent_states.items()}
+              if isinstance(ls.recurrent_states, dict)
+              else (ls.recurrent_states.clone() if ls.recurrent_states is not None else None))
+        snap[il] = (cs, rs)
+    return snap
+
+
+@torch.no_grad()
+def restore_gdn_states(cache, snap: dict[int, tuple], core_start: int, core_end: int) -> None:
+    """Restore snapshotted GDN `(conv_states, recurrent_states)` into `cache` in-place."""
+    layers = getattr(cache, "layers", None)
+    if layers is None:
+        return
+    for il, (cs, rs) in snap.items():
+        if il < core_start or il >= core_end or il >= len(layers):
+            continue
+        lp = layers[il]
+        if not _is_linear_layer(lp):
+            continue
+        if isinstance(cs, dict) and isinstance(lp.conv_states, dict):
+            _copy_state_dict_or_tensor(cs, lp.conv_states)
+            _copy_state_dict_or_tensor(rs, lp.recurrent_states)
+            if hasattr(lp, "has_previous_state"):
+                for k, v in cs.items():
+                    if v is not None:
+                        lp.has_previous_state[k] = True
+                        if hasattr(lp, "is_conv_states_initialized"):
+                            lp.is_conv_states_initialized[k] = True
+            if hasattr(lp, "is_recurrent_states_initialized") and isinstance(rs, dict):
+                for k, v in rs.items():
+                    if v is not None:
+                        lp.is_recurrent_states_initialized[k] = True
+        else:
+            if cs is not None:
+                if lp.conv_states is not None:
+                    lp.conv_states.copy_(cs)
+                else:
+                    lp.conv_states = cs.clone()
+            if rs is not None:
+                if lp.recurrent_states is not None:
+                    lp.recurrent_states.copy_(rs)
+                else:
+                    lp.recurrent_states = rs.clone()
+
+
+@torch.no_grad()
+def commit_gdn_per_item(caches: list, picked_p: torch.Tensor, core_start: int, core_end: int) -> None:
+    """Single Committed GDN State: commit each batch item `b`'s winning pass `picked_p[b]` into `caches[0]`."""
+    if not caches:
+        return
+    c0 = caches[0]
+    l0s = getattr(c0, "layers", None)
+    if l0s is None:
+        return
+    B = int(picked_p.shape[0])
+    for il in range(core_start, min(core_end, len(l0s))):
+        dst = l0s[il]
+        if not _is_linear_layer(dst):
+            continue
+        if B == 1:
+            p = int(picked_p[0].item())
+            if p != 0 and p < len(caches):
+                src = caches[p].layers[il]
+                _copy_state_dict_or_tensor(src.conv_states, dst.conv_states)
+                _copy_state_dict_or_tensor(src.recurrent_states, dst.recurrent_states)
+            continue
+        for p in range(1, len(caches)):
+            mask = picked_p == p
+            if not bool(mask.any()):
+                continue
+            idx = mask.nonzero(as_tuple=False).flatten()
+            src = caches[p].layers[il]
+            if isinstance(dst.conv_states, dict) and isinstance(src.conv_states, dict):
+                for k in dst.conv_states:
+                    if dst.conv_states[k] is not None and src.conv_states.get(k) is not None:
+                        dst.conv_states[k][idx] = src.conv_states[k][idx]
+                for k in dst.recurrent_states:
+                    if dst.recurrent_states[k] is not None and src.recurrent_states.get(k) is not None:
+                        dst.recurrent_states[k][idx] = src.recurrent_states[k][idx]
+            else:
+                if dst.conv_states is not None and src.conv_states is not None:
+                    dst.conv_states[idx] = src.conv_states[idx]
+                if dst.recurrent_states is not None and src.recurrent_states is not None:
+                    dst.recurrent_states[idx] = src.recurrent_states[idx]
+
+
+@torch.no_grad()
+def sync_kv_only(caches: list, src_idx: int, dst_start: int, core_start: int, core_end: int) -> None:
+    """Append `caches[src_idx]`'s newest single-token `(k_t, v_t)` slice to KV layers only (never touches GDN)."""
+    if dst_start >= len(caches) or src_idx >= len(caches):
+        return
+    csrc = caches[src_idx]
+    for p in range(dst_start, len(caches)):
+        cp = caches[p]
+        for il in range(core_start, core_end):
+            if il >= len(csrc.layers) or il >= len(cp.layers):
+                continue
+            ls = csrc.layers[il]
+            lp = cp.layers[il]
+            if _is_kv_layer(ls) and ls.keys is not None and ls.keys.numel() > 0:
+                k_new = ls.keys[:, :, -1:, :]
+                v_new = ls.values[:, :, -1:, :]
+                if getattr(lp, "keys", None) is None or lp.keys.numel() == 0:
+                    lp.keys = k_new.clone()
+                    lp.values = v_new.clone()
+                else:
+                    lp.keys = torch.cat([lp.keys, k_new], dim=2)
+                    lp.values = torch.cat([lp.values, v_new], dim=2)
+
+
+@torch.no_grad()
+def sync_kv_per_item(caches: list, picked_p: torch.Tensor, core_start: int, core_end: int) -> None:
+    """For batched decode under `shared_gdn=True`, overwrite newest KV slice on skipped passes `p > picked_p[b]`
+    so batched decode produces 100% identical KV caches to true `B=1` early exit."""
+    T = len(caches)
+    if T <= 1:
+        return
+    c0 = caches[0]
+    l0s = getattr(c0, "layers", None)
+    if l0s is None:
+        return
+    for il in range(core_start, min(core_end, len(l0s))):
+        if not _is_kv_layer(l0s[il]):
+            continue
+        for src_p in range(T - 1):
+            mask = picked_p == src_p
+            if not bool(mask.any()):
+                continue
+            idx = mask.nonzero(as_tuple=False).flatten()
+            ls = caches[src_p].layers[il]
+            if ls.keys is None or ls.keys.numel() == 0:
+                continue
+            for dst_p in range(src_p + 1, T):
+                ld = caches[dst_p].layers[il]
+                if ld.keys is not None and ld.keys.numel() > 0:
+                    ld.keys[idx, :, -1:, :] = ls.keys[idx, :, -1:, :]
+                    ld.values[idx, :, -1:, :] = ls.values[idx, :, -1:, :]
+
+
+@torch.no_grad()
 def sync_pass_caches(caches: list, src_idx: int, dst_start: int, core_start: int, core_end: int) -> None:
     """Keep skipped pass caches exact-length aligned with `caches[src_idx]` after early exit or T=1 skip.
     - Full-attention KV layers inside `[core_start, core_end)`: append `caches[src_idx]`'s newest single-token
@@ -135,6 +303,8 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_ta
             h = lm._layer(il, h, kw, pi=0, ri=0, cache=caches[0])
         out, coda_lora = h, True
     else:
+        shared_gdn = bool(getattr(lm.cfg, "shared_gdn", False)) and T >= 2
+        gdn_prev = snapshot_gdn_states(caches[0], cs, ce) if (shared_gdn and not prefill) else None
         for il in range(cs, ce):
             h = lm._layer(il, h, kw, cache=caches[0])
         m0 = h
@@ -161,7 +331,11 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_ta
 
         if skipped is not None and bool(skipped.all()):
             # True Pass-0 T=1 fast-path: zero extra core passes!
-            sync_pass_caches(caches, src_idx=0, dst_start=1, core_start=cs, core_end=ce)
+            if shared_gdn:
+                # caches[0] already holds committed S_t^(0); only sync KV lengths!
+                sync_kv_only(caches, src_idx=0, dst_start=1, core_start=cs, core_end=ce)
+            else:
+                sync_pass_caches(caches, src_idx=0, dst_start=1, core_start=cs, core_end=ce)
             out = m0
             coda_lora = True  # preserve looped </think> closure alignment
             if stats is not None:
@@ -179,13 +353,19 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_ta
                 exit_p = T - 1
                 halt_ps, step_vs = [], []
                 for p in range(1, T):
+                    if shared_gdn and gdn_prev is not None:
+                        restore_gdn_states(caches[p], gdn_prev, cs, ce)
                     mp = lm.step_pass(kw, anchor, ms, p, T, cache=caches[p], momentum=eff_mom, rem_as=rem_as)
                     ms.append(mp)
                     if use_halt:
                         hp = torch.sigmoid(lm.halt(ms[p], ms[p - 1], min(p - 1, lm.cfg.slots - 1)))
                         halt_ps.append(hp[:, -1].float().cpu())
                         if p < T - 1 and float(hp[0, -1].item()) >= halt_thr:
-                            sync_pass_caches(caches, src_idx=p, dst_start=p + 1, core_start=cs, core_end=ce)
+                            if shared_gdn:
+                                commit_gdn_per_item(caches, torch.tensor([p], device=ids.device), cs, ce)
+                                sync_kv_only(caches, src_idx=p, dst_start=p + 1, core_start=cs, core_end=ce)
+                            else:
+                                sync_pass_caches(caches, src_idx=p, dst_start=p + 1, core_start=cs, core_end=ce)
                             exit_p = p
                             break
                     else:
@@ -193,9 +373,15 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_ta
                               ms[p].float().norm(dim=-1).clamp_min(1e-6))
                         step_vs.append(sn[:, -1].float().cpu())
                         if p < T - 1 and float(sn[0, -1].item()) < exit_tau:
-                            sync_pass_caches(caches, src_idx=p, dst_start=p + 1, core_start=cs, core_end=ce)
+                            if shared_gdn:
+                                commit_gdn_per_item(caches, torch.tensor([p], device=ids.device), cs, ce)
+                                sync_kv_only(caches, src_idx=p, dst_start=p + 1, core_start=cs, core_end=ce)
+                            else:
+                                sync_pass_caches(caches, src_idx=p, dst_start=p + 1, core_start=cs, core_end=ce)
                             exit_p = p
                             break
+                if shared_gdn and exit_p == T - 1:
+                    commit_gdn_per_item(caches, torch.tensor([exit_p], device=ids.device), cs, ce)
                 out = _apply_omega(ms, exit_p, omega, eff_think_mask)
                 if stats is not None:
                     stats.setdefault("exit", []).append(exit_p + 1)
@@ -206,7 +392,13 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_ta
                     if step_vs:
                         stats.setdefault("steps", []).append(torch.stack(step_vs))
             else:
-                ms = lm.passes(kw, anchor, m0, T, caches=caches, momentum=eff_mom, rem_as=rem_as)
+                if shared_gdn and not prefill and gdn_prev is not None:
+                    ms = [m0]
+                    for p in range(1, T):
+                        restore_gdn_states(caches[p], gdn_prev, cs, ce)
+                        ms.append(lm.step_pass(kw, anchor, ms, p, T, cache=caches[p], momentum=eff_mom, rem_as=rem_as))
+                else:
+                    ms = lm.passes(kw, anchor, m0, T, caches=caches, momentum=eff_mom, rem_as=rem_as)
                 if use_halt:
                     probs = torch.stack([
                         torch.sigmoid(lm.halt(ms[p], ms[p - 1], min(p - 1, lm.cfg.slots - 1)))
@@ -238,6 +430,16 @@ def _forward(lm, ids, mask, pos2d, caches, mode, T, omega, momentum=0.0, exit_ta
                 if skipped is not None and bool(skipped.any()):
                     out = torch.where(skipped[..., None], m0, out)
                     passes_used = torch.where(skipped[:, -1], torch.ones_like(passes_used), passes_used)
+
+                if shared_gdn:
+                    picked_p = (
+                        torch.full((B,), T - 1, device=ids.device, dtype=torch.long)
+                        if prefill
+                        else (passes_used - 1)
+                    )
+                    commit_gdn_per_item(caches, picked_p, cs, ce)
+                    if not prefill:
+                        sync_kv_per_item(caches, picked_p, cs, ce)
 
                 if stats is not None and (use_halt or use_tau or use_skip):
                     stats.setdefault("exit", []).extend(passes_used.tolist())
