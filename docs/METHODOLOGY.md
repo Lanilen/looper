@@ -28,9 +28,12 @@ Verified end-to-end on `Qwen3.5-9B` (`1920X + R9700`, BF16) and designed to tran
 3. **Never Run Extra On-Policy SFT Polish After Stage 1 (The Static-CE Trap):**
    - Tightening KL (`0.10 → 0.12`, `ret_kl 0.0125 → 0.0048`) and raising `trace_frac` (`0.40 → 0.50`) lowered static teacher-forced 80-trace CE (`0.1925 → 0.1914`), **yet regressed live greedy Think accuracy by −6.2 pp on `GSM8K-48` (`75.0% → 68.8%`) and −9.3 pp on `MATH-500-32` (`53.1% → 43.8%`)** by pulling `</think>` length back toward stock's overthinking attractor (`2,954 → 3,449` think tokens).
    - **Rule:** Never select post-Stage-1 checkpoints by teacher-forced trace CE alone. After Stage 1, only **outcome-based RLVR** (verified answer + conciseness reward) should update recurrent/LoRA weights.
-4. **Train `SkipGateHead` Strictly on a Frozen Stage-1 Champion (`--skip-only`):**
-   - Freeze all Stage-1 weights (`--skip-only`) and train the Pass-0 `SkipGateHead` (`~0.53M` params on 9B) in ~18 minutes with **`coda_lora=True`** `T=1` oracle labels (matching decode's `coda_lora=True` fast-path so `</think>` never drifts to stock's doomloop attractor).
-   - Preserves Stage-1 champion weights **100% bit-for-bit** while achieving **`0.8986` AUROC** on 130,564 held-out 9B trace tokens.
+4. **Single Committed GDN State (`--shared-gdn`) + Parallel Skip-Dropout (`--skip-drop-max 0.50`):**
+   - On hybrid GDN models, maintaining `T` separate per-pass GDN caches creates a `B=1` vs batched divergence: overwriting looped GDN memory with Pass-0 stock state on `T=1` skips collapses `</think>` closure, while leaving GDN frozen drops skipped tokens from memory.
+   - **Structural fix (`6c9f613`):** Keep **one canonical committed GDN state** per linear layer (4× smaller GDN cache!). During Stage-1 training, parallel skip-dropout randomly bypasses `WorkspaceEntry`, `Mixer`, and core `PassLoRA` on `p_skip ~ U(0.05, 0.50)` of completion tokens so Pass-0 and Pass-`p` updates interleave inside one shared chunked GDN stream (and `coda_lora` learns to decode both cleanly). At decode, all passes read from the same pre-step $S_{t-1}$ and commit $S_t^{(p^*)}$ once from whichever pass exits (`T=1`, `T=2/3`, or `T=4`), guaranteeing **bit-exact `B=1` vs batched parity**.
+5. **Sampling Discipline (`presence_penalty` & `temp`):**
+   - Official Qwen3.5 cards split sampling between General Thinking (`temp=1.0, top_p=0.95, top_k=20, presence_penalty=1.5`) and Coding/Technical Thinking (`temp=0.6, top_p=0.95, top_k=20, presence_penalty=0.0`).
+   - Empirically, `temp=1.0 + presence_penalty=1.5` hurts even vanilla 9B under bounded token caps (`−6.2 pp` GSM8K-48, `−9.4 pp` MATH-32, `−9.4 pp` MMLU-Pro-32) and hurts looped models more because recurrence + LoopCD + Pantheon already address looping structurally. Default to `presence_penalty=0.0` (`temp=0.0` or `0.6`) and sweep carefully before publishing HF model-card recommendations.
 
 ---
 
@@ -57,6 +60,6 @@ Verified end-to-end on `Qwen3.5-9B` (`1920X + R9700`, BF16) and designed to tran
 ## 4. Pantheon & `llama.cpp` Integration Checklist
 
 1. **Add `<think>`-gated LoopCD (`omega=0.15`) to `pantheon/backends/looper.py`:** Currently missing in `LooperBackend`; apply `loopcd(ms[exit_p], ms[exit_p - 1], omega)` strictly inside `<think>` at the `early_exited_p` / final readout (never during prefill or post-`</think>`). Worth **+8 to +12 pp** on 9B.
-2. **Use `sync_pass_caches()` + `coda_lora=True` on `T=1` skip & early-exit `break`:** Reference implementation verified in [looper/generate.py](file:///srv/work/src/looper/looper/generate.py) (`B == 1` early-exit `break` + exact KV slice append + in-place GDN state copy).
+2. **Single Committed GDN State (`shared_gdn=True`) in `LooperBackend` & `llama.cpp`:** Use `snapshot_gdn_states` / `restore_gdn_states` / `commit_gdn_per_item` + `sync_kv_only` (only 1 GDN cache instead of 4 — cuts GDN VRAM 4× on 8 GB RX 480 and guarantees `B=1` = batched parity for `SkipGateHead` + `HaltingHead`!).
 3. **Micro-to-Macro Synergy:** Feed `HaltingHead` `p_halt`, `SkipGateHead` `p_skip`, and pass `step_norm` directly into Pantheon/Athena supervisors (already proven to lift `AthenaDone` AUROC from `0.906 → 0.997` on 0.8B).
 4. **8 GB RX 480 `llama.cpp` Port Target:** `T_max = 4` (3 extra core passes over 8 layers, `coda_lora=4`, `lora_rank=12`, `entry/mix=96`, plus tiny `HaltingHead` + `SkipGateHead` FP16 heads) at `~2.3–2.9` mean passes with Q4_K_XL base weights (~5.8 GB) leaves ~2 GB VRAM for 4-pass KV/GDN caches.

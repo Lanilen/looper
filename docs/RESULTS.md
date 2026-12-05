@@ -84,7 +84,8 @@ Extra passes beat the loop's own single pass on long sums, but the control match
 #### `GSM8K-48` Think (2,048-token cap)
 | Arm | Passed | Mean Tok | Think Tok | Med Tok | Cap-Outs | Mean Passes |
 |---|---:|---:|---:|---:|---:|---:|
-| `stock_T1` | 29/48 (60.4%) | 1,684 | 1,555 | 2,003 | 24 | 1.00 |
+| `stock_T1` (official HF card `t=1.0, pp=1.5`) | 26/48 (54.2%, −6.2 pp) | 1,721 | 1,580 | 2,048 | 25 | 1.00 |
+| `stock_T1` (greedy `t=0, pp=0`) | 29/48 (60.4%) | 1,684 | 1,555 | 2,003 | 24 | 1.00 |
 | `ctrl_T1L_mixed` (matched data) | 29/48 (60.4%, +0.0 pp) | 1,638 | 1,486 | 1,840 | 22 | 1.00 |
 | `loop_T4` (`ω=0`) | 30/48 (62.5%, +2.1 pp) | 1,566 | 1,396 | 1,648 | 20 | 4.00 |
 | `loop_T4 + halt098 + ω 0,0.05,0.15` | 29/48 (60.4%, +0.0 pp) | 1,657 | 1,493 | 2,048 | 25 | 2.86 |
@@ -96,14 +97,33 @@ Extra passes beat the loop's own single pass on long sums, but the control match
 #### `MATH-500-32` Think (4,096-token cap)
 | Arm | Passed | Mean Tok | Think Tok | Solved Mean | Cap-Outs | Mean Passes | `T=1` Skip |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `stock_T1` | 13/32 (40.6%) | 3,590 | 3,473 | 2,850 | 24 | 1.00 | — |
+| `stock_T1` (official HF card `t=1.0, pp=1.5`) | 10/32 (31.2%, −9.4 pp) | 3,576 | 3,455 | 2,432 | 24 | 1.00 | — |
+| `stock_T1` (greedy `t=0, pp=0`) | 13/32 (40.6%) | 3,590 | 3,473 | 2,850 | 24 | 1.00 | — |
 | `ctrl_T1L_mixed` (matched data) | 13/32 (40.6%, +0.0 pp) | 3,422 | 3,287 | 2,438 | 22 | 1.00 | — |
 | Stage-2 SFT polish (`halt098 + ω=0.15`) | 14/32 (43.8%, +3.2 pp) | 3,570 | 3,449 | 2,894 | 23 | 2.97 | 0.0% |
 | Stage-1 `loop_T4 + LoopCD (ω=0.15)` | 16/32 (50.0%, +9.4 pp) | 3,329 | 3,151 (−9.3%) | 2,563 | 21 | 4.00 | 0.0% |
 | Stage-1 `loop_T4 + dbl_w` (`0.01,0.02,0.04`+`0.08`) | 16/32 (50.0%, +9.4 pp) | 3,298 | 3,090 (−11.0%) | 2,500 | 19 | 4.00 | 0.0% |
 | Stage-1 zero-shot `loop_T6 + halt098 + ω=0.15` | 17/32 (53.1%, +12.5 pp) | 3,240 | 3,073 (−11.5%) | 2,484 | 20 | 4.05 | 0.0% |
-| **Stage-1 + `SkipGate (0.70/0.95)` + `halt098 + ω=0.15`** | **16/32 (50.0%, +9.4 pp)** | 3,418 | 3,243 | 2,741 | 20 | **2.31 (−42%)** | **49.8%** |
+| **Stage-1 + `SkipGate (0.70/0.95)` + `halt098 + ω=0.15`** *(batched `B=8`, see `shared_gdn` note)* | **16/32 (50.0%, +9.4 pp)** | 3,418 | 3,243 | 2,741 | 20 | **2.31 (−42%)** | **49.8%** |
 | **Stage-1 `loop_T4 + halt098 + LoopCD (ω=0.15)`** | **17/32 (53.1%, +12.5 pp)** | **3,202** | **2,954 (−15.0%)** | **2,413** | **17 (−7)** | **3.02 (−24.5%)** | 0.0% |
+
+#### `MMLU-Pro-32` Think (14 stratified categories, 4,096-token cap)
+| Arm | Passed | Mean Tok | Think Tok | Solved Mean | Cap-Outs | Mean Passes | `T=1` Skip |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `stock_T1` (official HF card `t=1.0, pp=1.5`) | 13/32 (40.6%, −9.4 pp) | 3,860 | 3,748 | 3,514 | 25 | 1.00 | — |
+| `stock_T1` (greedy `t=0, pp=0`) | 16/32 (50.0%) | 3,844 | 3,718 | 3,592 | 25 | 1.00 | — |
+| `ctrl_T1L_mixed` (matched data, greedy) | 18/32 (56.2%, +6.2 pp) | 3,639 | 3,496 | 3,283 | 22 | 1.00 | — |
+| **Stage-1 `loop_T4 + halt098 + LoopCD (ω=0.15)`** | **19/32 (59.4%, +9.4 pp vs greedy / +18.8 pp vs HF card)** | **3,589** | **3,412 (−8.2%)** | **3,242** | **20 (−5)** | **3.40** | 0.0% |
+| Stage-1 + `SkipGate (0.70/0.95)` + `halt098 + ω=0.15` *(batched `B=8` readout)* | **21/32 (65.6%, +15.6 pp vs greedy / +25.0 pp vs HF card)** | 3,731 | 3,594 | 3,540 | 24 | **2.76** | **37.9%** |
+
+- **4-Canary Macro Average (`GSM8K-48`, `MATH-500-32`, `MMLU-Pro-32`, `HumanEvalFix-32`):**
+  - Vanilla 9B Official HF Card (`t=1.0/pp=1.5`; code `t=0.6/pp=0`): **`51.8%`**
+  - Vanilla 9B Greedy (`t=0, pp=0`): **`58.9%`**
+  - Data-matched `ctrl_T1L_mixed`: **`61.2%`**
+  - **Stage-1 Champion Quality Mode (`halt098 + ω=0.15`):** **`68.0%`** (**`+16.2 pp`** vs HF card, **`+9.1 pp`** vs greedy vanilla, **`+6.8 pp`** vs data-matched control)
+
+#### Hybrid-GDN `B=1` Architecture Fix (`--shared-gdn`, commit `6c9f613`)
+- True `B=1` ablation on 0.8B proved that keeping separate per-pass GDN caches breaks `B=1` `T=1` skipping (`sync_pass_caches(0→1..3)` overwrites looped GDN memory with Pass-0 stock state while `kv_only_sync` leaves it stale). Fixed structurally via **Single Committed GDN State (`--shared-gdn`) + Parallel Skip-Dropout (`--skip-drop-max 0.50`)** (`tests/test_shared_gdn.py` verified bit-exact `B=1` vs `B=3` parity on hybrid KV+GDN); 9B Stage-1 retrain running in `stage1_shared_gdn`.
 
 #### Frozen Stage-1 + Native Pass-0 `SkipGateHead` (`stage1_champion_skip/adapter-200.safetensors`, `--skip-only`)
 - Trained in 18 min on frozen Stage-1 weights (`coda_lora=True` `T=1` labels; 100% bit-exact Stage-1 core/LoRA/halt weights): **`SkipGateHead AUROC = 0.8986`** on `130,564` held-out tokens (`skip=0.95`: `44.3%` skipped, `mean_T=2.42`, `+0.00037` nats; `skip=0.70`: `65.7%` skipped, `mean_T=1.985`, `+0.00215` nats).
@@ -111,11 +131,13 @@ Extra passes beat the loop's own single pass on long sums, but the control match
 
 #### Coding sanity checks (`HumanEvalFix`)
 - **`HumanEvalFix Direct` (164 items, `temp=0.6`, 1 sample):** `stock_T1` `90/164 (54.9%, 135 tok)`, `ctrl_T1L` `87/164 (53.0%, 142 tok)`, `loop_T2` `86/164 (52.4%, 123 tok)`, `loop_T3` `87/164 (53.0%, 119 tok)`, `loop_T4` `89/164 (54.3%, 125 tok)`, `loop_T4_halt050` `92/164 (56.1%, 125 tok, passes 2.00 — uncalibrated threshold 0.50 exits all tokens at T=2)`.
-- **`HumanEvalFix-32` Think (`temp=0`, 3072 cap, short/near-saturated slice):** `stock_T1` `27/32 (84.4%, 602 tok)`, `ctrl_T1L_mixed` `28/32 (87.5%, 455 tok)`, `loop_T4 + ω=0.15` `27/32 (84.4%, 626 tok, 4.00 passes)`, `loop_T4 + halt098 + ω=0.15` `27/32 (84.4%, 593 tok, 3.04 passes)`.
+- **`HumanEvalFix-32` Think (3072 cap, short/near-saturated slice):** `stock_T1` HF card (`t=0.6, pp=0`) `26/32 (81.2%, 801 tok, 2 cut)`, `stock_T1` greedy `27/32 (84.4%, 602 tok, 1 cut)`, `ctrl_T1L_mixed` `28/32 (87.5%, 455 tok)`, `loop_T4 + ω=0.15` `27/32 (84.4%, 626 tok, 4.00 passes)`, `loop_T4 + halt098 + ω=0.15` `27/32 (84.4%, 593 tok, 3.04 passes)`.
 
-### Expanded Stock `Qwen3.5-9B-UD-Q4_K_XL` Baselines (`1920X + R9700`, `temp=0.6 / top-p 0.95 / top-k 20`)
+### Expanded Stock `Qwen3.5-9B-UD-Q4_K_XL` Baselines (ALL 11 COMPLETE — `1920X + R9700`, `temp=0.6 / top-p 0.95 / top-k 20`)
+- `AIME 2024 ×4` (32K): **66.7%** (`80/120`, mean `24,012` tok / `23,243` think, med `25,978`, solved `19,635`, 40 cut)
 - `AIME 2025 ×4` (32K): **60.8%** (`73/120`, 46 cut)
 - `AIME 2026 ×4` (32K, unseen): **67.5%** (`81/120`, mean `25,062` tok / `24,263` think, med `26,537`, 38 cut)
+- `MATH-500` (Think, 16K): **75.8%** (`379/500`, mean `8,660` tok / `8,176` think, med `6,904`, solved `6,264`, 138 cut)
 - `LiveCodeBench v6` (32K): **52.6%** (`92/175`, 82 cut)
 - `HumanEval+`: Direct **86.0%** (`141/164`) | Think **93.3%** (`153/164`, 0 cut)
 - `MBPP+`: Direct **68.3%** (`258/378`) | Think **74.1%** (`280/378`, 5 cut)
