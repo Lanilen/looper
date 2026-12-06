@@ -32,7 +32,7 @@ if [ -d /sys/class/kfd/kfd/topology/nodes ] && ! command -v nvidia-smi >/dev/nul
   export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:False}
   export LOOPER_SHIFT_CONV=${LOOPER_SHIFT_CONV:-1}
 fi
-export PYTHONPATH=$here PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1
+export PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" PYTHONUNBUFFERED=1 TOKENIZERS_PARALLELISM=false HF_HUB_OFFLINE=1
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 cd "$here"
 exec "$V/bin/python" "$@"
