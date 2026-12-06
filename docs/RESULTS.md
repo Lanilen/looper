@@ -154,7 +154,20 @@ Architectural fix for the hybrid-GDN `B=1` `SkipGate` dilemma: instead of keepin
   - `SkipGate OFF` (`halt098+o015`): `8/12 (66.7%)`, `1,586` tok (`solved 1,355`), `5 cut`, `2.62` passes, **`2,327s`**
   - `SkipGate ON` (`skip85/t95+halt098+o015`): **`8/12 (66.7%)`**, **`1,442` tok** (`solved 1,140`, `-144` tok), **`4 cut`** (`-1` cut), **`2.05` passes (`55.4%` skip)**, **`1,791s` (`-23.0%` real wall-clock speedup!)**
   - `SkipGate ON` (`skip85/t99+halt098+o015`): `7/12 (58.3%)`, `1,593` tok, `6 cut`, `2.28` passes (`36.6%` skip), **`2,266s`**.
-- **9B Dr.GRPO v2 (on `stage1_shared_gdn_v2`, `MATH L1–3`, `G=8 × P=2`, pure `0/1` reward, `24.46 GiB` peak VRAM):** Step `10 → 20` `MATH-32` strict closed **`40.6% → 50.0%` (`+9.4 pp`)**, any **`43.8% → 53.1%`** (`+15.6 pp` closure, `-149` tok), `GSM8K-32` `53.1% → 56.25%`, `lora_logit_share = 0.1826` (`kl = 0.0012`). Currently running steps `20 → 40`.
+- **9B Dr.GRPO v2 (`rlvr_drgrpo_sgdn_v2`, steps `0 → 40` on `stage1_shared_gdn_v2`, `MATH L1–3`, `G=8 × P=2`, pure `0/1` reward, `24.46 GiB` peak VRAM):**
+  - `RLVR_EVAL` trajectory: Step 10 (`MATH 40.6%` / `GSM 53.1%`, `score 0.6719`) → Step 20 (`50.0%` / `56.2%`, `0.7812`) → Step 30 (`43.8%` / `71.9%`, `0.7969`) → **Step 40 BEST (`MATH 50.0%` strict / `53.1%` any, `3,058` tok; `GSM 75.0%` / `81.25%` closed, `1,481` tok; `lora_logit_share = 0.2515`; `score = 0.8750`)**.
+  - Frozen `--skip-only` re-fit (`rlvr_drgrpo_sgdn_v2_skip/adapter-200.safetensors`, `18 min`): `HaltingHead AUROC` `T2=0.8101 / T3=0.7491`, `SkipGateHead AUROC = 0.8897` (`skip=0.99` → `29.9%` skip, `+0.00012` nats; `skip=0.85` → `61.0%` skip).
+  - **Post-Dr.GRPO v2 4-Domain + `LongBench-v2` Verification (`1920X + R9700`, Greedy):**
+
+| Domain | Vanilla Greedy | Stage-1 v2 Quality | **Dr.GRPO v2 Quality (`halt098+o015`)** | **Dr.GRPO v2 `skip85/t99`** |
+|---|---:|---:|---:|---:|
+| `GSM8K-48` (`2048`) | `60.4%` (`24` cut) | `64.6%` (`19` cut) | **`70.8%` (`34/48`, `16` cut, `1,549` tok, `2.75p`)** | `62.5%` (`30/48`, `21` cut, `2.38p`, `38.3%` skip) |
+| `MATH-32` (`4096`) | `40.6%` (`24` cut) | `50.0%` (`19` cut) | **`56.2%` (`18/32`, `16` cut, `3,058` tok, `2.86p`)** | `53.1%` (`17/32`, `16` cut, `2.49p`, `36.4%` skip) |
+| `MMLU-Pro-32` (`4096`) | `50.0%` (`25` cut) | `59.4%` (`20` cut) | `46.9%` (`15/32`, `23` cut, `3.23p`) | `46.9%` (`15/32`, `21` cut, `2.94p`, `25.9%` skip) |
+| `HumanEvalFix-32` (`3072`, OOD) | `84.4%` (`1` cut) | `78.1%` (`0` cut) | `81.2%` (`26/32`, `0` cut, `462` tok, `2.95p`) | **`84.4%` (`27/32`, `1` cut, `534` tok, `2.61p`, `35.5%` skip)** |
+| **4-Domain Macro** | `58.9%` | `63.0%` | **`63.8%` (`+4.9 pp` vs vanilla)** | `61.7%` |
+| `LongBench-v2 Direct-32` (`512` cap, 16K ctx) | `12.5%` (`24` cut) | `12.5%` (`19` cut) / `15.6%` (`skip99`, `16` cut) | `9.4%` (`3/32`, `14` cut, `430` tok) | `9.4%` (`3/32`, `18` cut, `441` tok) |
+| `GSM8K-12 True B=1` (`par=1`) | — | `66.7%` (`5` cut, `2,327s`) | — | **`75.0%` (`9/12`, `3` cut, `2.22p`, `43.9%` skip, `2,108s`)** |
 
 ### Expanded Stock `Qwen3.5-9B-UD-Q4_K_XL` Baselines (ALL 11 COMPLETE — `1920X + R9700`, `temp=0.6 / top-p 0.95 / top-k 20`)
 - `AIME 2024 ×4` (32K): **66.7%** (`80/120`, mean `24,012` tok / `23,243` think, med `25,978`, solved `19,635`, 40 cut)
