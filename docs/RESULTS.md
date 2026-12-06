@@ -133,6 +133,24 @@ Extra passes beat the loop's own single pass on long sums, but the control match
 - **`HumanEvalFix Direct` (164 items, `temp=0.6`, 1 sample):** `stock_T1` `90/164 (54.9%, 135 tok)`, `ctrl_T1L` `87/164 (53.0%, 142 tok)`, `loop_T2` `86/164 (52.4%, 123 tok)`, `loop_T3` `87/164 (53.0%, 119 tok)`, `loop_T4` `89/164 (54.3%, 125 tok)`, `loop_T4_halt050` `92/164 (56.1%, 125 tok, passes 2.00 — uncalibrated threshold 0.50 exits all tokens at T=2)`.
 - **`HumanEvalFix-32` Think (3072 cap, short/near-saturated slice):** `stock_T1` HF card (`t=0.6, pp=0`) `26/32 (81.2%, 801 tok, 2 cut)`, `stock_T1` greedy `27/32 (84.4%, 602 tok, 1 cut)`, `ctrl_T1L_mixed` `28/32 (87.5%, 455 tok)`, `loop_T4 + ω=0.15` `27/32 (84.4%, 626 tok, 4.00 passes)`, `loop_T4 + halt098 + ω=0.15` `27/32 (84.4%, 593 tok, 3.04 passes)`.
 
+### Single Committed GDN State (`--shared-gdn`) & Easy-Token Skip-Dropout (`1920X + R9700`, 2026-12-06)
+Architectural fix for the hybrid-GDN `B=1` `SkipGate` dilemma: instead of keeping `T` independent GDN recurrent state streams (where `T=1` skipping either overwrote looped GDN memory or left it stale), all passes read pre-step $S_{t-1}$ and commit a single canonical GDN state $S_t^{(p^*)}$ from the exiting pass (4× smaller GDN cache, bit-exact `B=1` vs batched parity).
+- **v1 (`stage1_shared_gdn`, blind random `--skip-drop-frac 0.75 --skip-drop-max 0.50`):** Proved true `B=1` `SkipGate` wall-clock speedup (`-10.6%`: `1,989s` vs `2,226s`, zero trace bloat), but uniform skip-dropout dropped hard math/code/`</think>` tokens and regressed 4-domain macro `-9.4 pp` (`68.0% → 58.6%`, `HumanEvalFix-32` `68.8%`).
+- **v2 (`stage1_shared_gdn_v2`, easy-token-only `--skip-drop-ce 0.25 --skip-drop-frac 0.40 --skip-drop-max 0.35`, `</think>` excluded):** Stronger heads (`HaltingHead AUROC T2=0.8190 / T3=0.7672`, `SkipGateHead AUROC=0.8945`, `lora_logit_share=0.1215`, `T1 0.2117 → T2 0.1925`, latent `12.9% → 32.5%`), zero early-closure collapse, and **`-23.0%` real `B=1` wall-clock speedup**:
+
+| Domain (Greedy Think) | Vanilla Greedy | Old Stage-1 (4× GDN) | v1 Quality (`blind`) | **v2 Quality (`easy-only`)** | **v2 SkipGate (`skip85/t95`)** |
+|---|---:|---:|---:|---:|---:|
+| `GSM8K-48` (`2048`) | 60.4% (`24` cut) | 75.0% (`19` cut) | 68.8% (`19` cut) | **64.6%** (`19` cut, `2.69p`) | **62.5%** (`24` cut, `2.21p`, `49.6%` skip) |
+| `MATH-32` (`4096`) | 40.6% (`24` cut) | 53.1% (`17` cut) | 46.9% (`21` cut) | **50.0%** (`19` cut, `2.78p`) | **46.9%** (`20` cut, `2.29p`, `49.3%` skip) |
+| `MMLU-Pro-32` (`4096`) | 50.0% (`25` cut) | 59.4% (`20` cut) | 50.0% (`22` cut) | **59.4%** (`20` cut, `3.14p`) | **46.9%** (`25` cut, `2.79p`, `35.0%` skip) |
+| `HumanEvalFix-32` (`3072`) | 84.4% (`1` cut) | 84.4% (`1` cut) | 68.8% (`3` cut) | **78.1%** (`0` cut, `2.93p`) | **81.2%** (`0` cut, `491t`, `2.48p`, `44.1%` skip) |
+| **4-Domain Macro** | **58.9%** | **68.0%** | **58.6%** | **63.0%** (`+4.1 pp` vs vanilla) | **59.4%** |
+
+- **True `B=1` Single-Stream Proof (`GSM8K-12`, `par=1`, `1920X + R9700`, v2):**
+  - `SkipGate OFF` (`halt098+o015`): `8/12 (66.7%)`, `1,586` tok (`solved 1,355`), `5 cut`, `2.62` passes, **`2,327s`**
+  - `SkipGate ON` (`skip85/t95+halt098+o015`): **`8/12 (66.7%)`**, **`1,442` tok** (`solved 1,140`, `-144` tok), **`4 cut`** (`-1` cut), **`2.05` passes (`55.4%` skip)**, **`1,791s` (`-23.0%` real wall-clock speedup!)**
+- **9B Dr.GRPO v2 Pipeline Validation (20 steps on v1, `MATH L1–3`, `G=8 × P=2`, pure `0/1` reward, `24.44 GiB` peak VRAM):** Step `10 → 20` `MATH-32` strict closed **`37.5% → 46.9%` (`+9.4 pp`)**, any **`43.8% → 50.0%`** (`-207` tok), `GSM8K-32` closure **`62.5% → 75.0%`**, `lora_logit_share` dropped **`0.2080 → 0.1756`**. Now running on v2 (`rlvr_drgrpo_sgdn_v2`).
+
 ### Expanded Stock `Qwen3.5-9B-UD-Q4_K_XL` Baselines (ALL 11 COMPLETE — `1920X + R9700`, `temp=0.6 / top-p 0.95 / top-k 20`)
 - `AIME 2024 ×4` (32K): **66.7%** (`80/120`, mean `24,012` tok / `23,243` think, med `25,978`, solved `19,635`, 40 cut)
 - `AIME 2025 ×4` (32K): **60.8%** (`73/120`, 46 cut)
