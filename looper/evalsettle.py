@@ -315,7 +315,8 @@ def _auroc(scores: list[float], labels: list[int]) -> float | None:
 
 
 def evaluate_traces(model_dir: str, adapter_path: str, traces_path: str, val_traces: int,
-                    t_max: int, max_len: int, eps_list: list[float], device: str) -> dict:
+                    t_max: int, max_len: int, eps_list: list[float], device: str,
+                    skip_max_rel_shift: float = 0.0) -> dict:
     import torch
     import torch.nn.functional as F
     from transformers import AutoTokenizer
@@ -351,7 +352,10 @@ def evaluate_traces(model_dir: str, adapter_path: str, traces_path: str, val_tra
     halt_labels = defaultdict(list)
     skip_scores = []
     skip_labels = []
+    skip_labels_safe = []
     skip_ce_t1c = []  # per-token CE of T=1 with coda_lora=True (matching decode fast-path)
+    all_rel_shifts = []
+    all_logit_settled = []
     all_ce_cols = [[] for _ in range(t_max)]
     all_halt_cols = [[] for _ in range(max(0, t_max - 2))]
 
@@ -414,6 +418,11 @@ def evaluate_traces(model_dir: str, adapter_path: str, traces_path: str, val_tra
                     halt_scores[p_ + 1].extend(hp_t.tolist())
                     halt_labels[p_ + 1].extend(y_exit)
 
+            # Per-token relative hidden-state shift between Pass-0 (m0) and final pass (ms[-1])
+            mf_ans = ms[-1][mask].float()
+            rs_t = ((mf_ans - m0[mask].float()).norm(dim=-1) / mf_ans.norm(dim=-1).clamp_min(1e-6)).cpu()
+            all_rel_shifts.append(rs_t)
+
             # Evaluate Pass-0 SkipGateHead AUROC & Pareto (with coda_lora=True fast-path!)
             if lm.skip is not None:
                 sp_t = torch.sigmoid(lm.skip(m0, anchor)[mask]).float().cpu()
@@ -426,9 +435,14 @@ def evaluate_traces(model_dir: str, adapter_path: str, traces_path: str, val_tra
                     p0c_parts.append(lg0c.argmax(-1).cpu())
                 ce0c = torch.cat(c0c_parts)
                 pr0c = torch.cat(p0c_parts)
-                y_skip = ((pr0c == preds[-1]) & (ce0c <= ces[-1] + eps0)).int().tolist()
+                logit_ok = (pr0c == preds[-1]) & (ce0c <= ces[-1] + eps0)
+                all_logit_settled.append(logit_ok)
+                y_skip = logit_ok.int().tolist()
                 skip_scores.extend(sp_t.tolist())
                 skip_labels.extend(y_skip)
+                if skip_max_rel_shift > 0.0:
+                    y_safe = (logit_ok & (rs_t <= skip_max_rel_shift)).int().tolist()
+                    skip_labels_safe.extend(y_safe)
                 skip_ce_t1c.append(ce0c)
                 for p_ in range(t_max):
                     all_ce_cols[p_].append(ces[p_])
@@ -452,8 +466,27 @@ def evaluate_traces(model_dir: str, adapter_path: str, traces_path: str, val_tra
                         loop_only_counts[eps]["all"][y - 1] += 1
                         loop_only_counts[eps]["high_entropy" if e0 >= 1.0 else "low_entropy"][y - 1] += 1
 
+    def _qstats(t: torch.Tensor) -> dict:
+        if t.numel() == 0:
+            return {}
+        qs = torch.quantile(t.float(), torch.tensor([0.10, 0.25, 0.50, 0.75, 0.90])).tolist()
+        return {
+            "n": int(t.numel()),
+            "mean": round(float(t.float().mean().item()), 5),
+            "p10": round(qs[0], 5), "p25": round(qs[1], 5), "p50": round(qs[2], 5),
+            "p75": round(qs[3], 5), "p90": round(qs[4], 5),
+        }
+
+    rs_all = torch.cat(all_rel_shifts) if all_rel_shifts else torch.empty(0)
+    rel_shift_summary = {"all": _qstats(rs_all)}
+    if all_logit_settled:
+        ls_mask = torch.cat(all_logit_settled)
+        rel_shift_summary["logit_settled"] = _qstats(rs_all[ls_mask])
+        rel_shift_summary["logit_unsettled"] = _qstats(rs_all[~ls_mask])
+
     skip_pareto = []
     skip_auroc = _auroc(skip_scores, skip_labels) if skip_scores else None
+    skip_auroc_safe = _auroc(skip_scores, skip_labels_safe) if skip_labels_safe else None
     if skip_scores and skip_ce_t1c:
         sp_all = torch.tensor(skip_scores, dtype=torch.float32)
         ce_t1c_all = torch.cat(skip_ce_t1c)
@@ -464,7 +497,7 @@ def evaluate_traces(model_dir: str, adapter_path: str, traces_path: str, val_tra
         )
         ce_tmax = float(ce_mat[-1].mean().item())
         for hthr in (0.98, 0.95):
-            for sthr in (1.01, 0.95, 0.90, 0.85, 0.80, 0.70, 0.60):
+            for sthr in (1.01, 0.995, 0.99, 0.98, 0.95, 0.90, 0.85, 0.80, 0.70, 0.60):
                 chosen = torch.full((len(sp_all),), t_max - 1, dtype=torch.long)
                 if halt_mat is not None:
                     for p_idx in range(halt_mat.shape[0] - 1, -1, -1):
@@ -472,6 +505,7 @@ def evaluate_traces(model_dir: str, adapter_path: str, traces_path: str, val_tra
                 skipped = sp_all >= sthr
                 chosen = torch.where(skipped, torch.zeros_like(chosen), chosen)
                 ce_sel = float(ce_mat.gather(0, chosen.unsqueeze(0)).squeeze(0).mean().item())
+                sk_rs = float(rs_all[skipped].mean().item()) if bool(skipped.any()) else 0.0
                 skip_pareto.append({
                     "halt_thr": hthr,
                     "skip_thr": "off" if sthr > 1.0 else sthr,
@@ -479,6 +513,7 @@ def evaluate_traces(model_dir: str, adapter_path: str, traces_path: str, val_tra
                     "mean_T": round(float((chosen + 1).float().mean().item()), 3),
                     "ce": round(ce_sel, 5),
                     "delta_vs_Tmax": round(ce_sel - ce_tmax, 5),
+                    "skipped_rel_shift": round(sk_rs, 5),
                 })
 
     report = {
@@ -493,6 +528,9 @@ def evaluate_traces(model_dir: str, adapter_path: str, traces_path: str, val_tra
             for t, a in ((t, _auroc(halt_scores[t], halt_labels[t])) for t in sorted(halt_scores))
         },
         "skip_gate_auroc": round(skip_auroc, 4) if skip_auroc is not None else None,
+        **({"skip_gate_auroc_state_safe": round(skip_auroc_safe, 4),
+            "skip_max_rel_shift": skip_max_rel_shift} if skip_auroc_safe is not None else {}),
+        "rel_shift_summary": rel_shift_summary,
         "skip_pareto": skip_pareto,
         "by_eps": {},
     }
@@ -518,24 +556,31 @@ def main():
     ap.add_argument("--t-max", type=int, default=4)
     ap.add_argument("--max-len", type=int, default=4096)
     ap.add_argument("--eps", default="0.05,0.02,0.10", help="comma-separated CE tolerances (nats)")
+    ap.add_argument("--skip-max-rel-shift", type=float, default=0.0, help="optional state-drift threshold for state-safe SkipGate AUROC")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
     eps_list = [float(x) for x in a.eps.split(",")]
-    rep = evaluate_traces(a.model, a.adapter, a.traces, a.val_traces, a.t_max, a.max_len, eps_list, a.device)
+    rep = evaluate_traces(a.model, a.adapter, a.traces, a.val_traces, a.t_max, a.max_len, eps_list, a.device,
+                          skip_max_rel_shift=a.skip_max_rel_shift)
     with open(a.out, "w") as f:
         json.dump(rep, f, indent=2)
     print(f"CE by T: {rep['ce_by_T']}", flush=True)
+    if rep.get("rel_shift_summary"):
+        print(f"RelShift summary: {rep['rel_shift_summary']}", flush=True)
     if rep["halt_auroc_by_T"]:
         print(f"HaltingHead AUROC: {rep['halt_auroc_by_T']}", flush=True)
     if rep.get("skip_gate_auroc") is not None:
-        print(f"SkipGateHead AUROC: {rep['skip_gate_auroc']}", flush=True)
+        safe_s = (f" | state_safe(rs<={rep['skip_max_rel_shift']})={rep['skip_gate_auroc_state_safe']}"
+                  if "skip_gate_auroc_state_safe" in rep else "")
+        print(f"SkipGateHead AUROC: {rep['skip_gate_auroc']}{safe_s}", flush=True)
         for row in rep.get("skip_pareto", []):
             if row["halt_thr"] == 0.98:
                 print(
                     f"  [pareto h=0.98 skip={str(row['skip_thr']):>4s}] skip={100*row['t1_skip_rate']:5.1f}% "
-                    f"mean_T={row['mean_T']:.3f} ce={row['ce']:.5f} (dTmax={row['delta_vs_Tmax']:+.5f})",
+                    f"mean_T={row['mean_T']:.3f} ce={row['ce']:.5f} (dTmax={row['delta_vs_Tmax']:+.5f}, "
+                    f"sk_rs={row.get('skipped_rel_shift', 0.0):.4f})",
                     flush=True,
                 )
     primary = rep["by_eps"][f"eps={eps_list[0]}"]["all_tokens_T1_to_Tmax"]

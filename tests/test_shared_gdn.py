@@ -91,5 +91,42 @@ def test_looper_shared_gdn_exact_b1_vs_b3_parity():
     print("LOOPER SHARED_GDN EXACT B=1 vs B=3 PARITY PASS! exits:", st_b1["exit"])
 
 
+def test_compute_skip_targets_state_drift_and_boundaries():
+    from looper.train import compute_skip_targets
+
+    pr_t1 = torch.tensor([10, 20, 30, 40, 50])
+    pr_fin = torch.tensor([10, 20, 99, 40, 50])
+    ce_t1 = torch.tensor([0.02, 0.02, 0.02, 0.02, 0.20])
+    ce_fin = torch.tensor([0.01, 0.01, 0.01, 0.01, 0.01])
+    # Token 0: small shift (0.05), Token 1: large shift (0.50), Token 2: argmax mismatch,
+    # Token 3: forbidden </think> id=40, Token 4: CE gap > 0.05
+    mf = torch.tensor([
+        [1.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 0.0],
+    ])
+    m0 = torch.tensor([
+        [0.95, 0.0],
+        [0.50, 0.0],
+        [1.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 0.0],
+    ])
+    tg = torch.tensor([10, 20, 30, 40, 50])
+
+    # Without state-drift guard: tokens 0 & 1 are positive (token 3 blocked by forbidden_ids)
+    y_no_rs, rs = compute_skip_targets(pr_t1, pr_fin, ce_t1, ce_fin, 0.05, m0, mf, max_rel_shift=0.0, tg_ans=tg, forbidden_ids=(40, 999))
+    assert y_no_rs.tolist() == [1.0, 1.0, 0.0, 0.0, 0.0], f"got {y_no_rs.tolist()}"
+    assert abs(float(rs[0]) - 0.05) < 1e-5 and abs(float(rs[1]) - 0.50) < 1e-5
+
+    # With state-drift guard (0.18): token 1 (shift=0.50) is ALSO blocked -> only token 0 is skippable!
+    y_rs, _ = compute_skip_targets(pr_t1, pr_fin, ce_t1, ce_fin, 0.05, m0, mf, max_rel_shift=0.18, tg_ans=tg, forbidden_ids=(40, 999))
+    assert y_rs.tolist() == [1.0, 0.0, 0.0, 0.0, 0.0], f"got {y_rs.tolist()}"
+    print("COMPUTE_SKIP_TARGETS STATE-DRIFT & BOUNDARY GUARD PASS!")
+
+
 if __name__ == "__main__":
     test_looper_shared_gdn_exact_b1_vs_b3_parity()
+    test_compute_skip_targets_state_drift_and_boundaries()

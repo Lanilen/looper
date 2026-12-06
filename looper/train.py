@@ -132,6 +132,41 @@ def kl_topk(t_v, t_i, s_logits, stop_token_id=None, t_stop_lp=None, lam_stop=0.0
 CHUNK = 256   # positions a chunk: logits over the 248k vocabulary are ~0.25 GB a chunk in fp32
 
 
+def compute_skip_targets(
+    pr_t1: torch.Tensor,
+    pr_fin: torch.Tensor,
+    ce_t1: torch.Tensor,
+    ce_fin: torch.Tensor,
+    halt_eps: float,
+    m0_ans: torch.Tensor | None = None,
+    mf_ans: torch.Tensor | None = None,
+    max_rel_shift: float = 0.0,
+    tg_ans: torch.Tensor | None = None,
+    forbidden_ids: tuple[int | None, ...] = (),
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Binary Pass-0 T=1 SkipGateHead supervision targets with optional state-drift & boundary guards.
+
+    A token is labeled safe to skip (`1.0`) iff:
+      1. Next-token argmax agrees (`pr_t1 == pr_fin`) and CE is within `halt_eps` nats.
+      2. If `max_rel_shift > 0` and `(m0_ans, mf_ans)` are provided, relative hidden-state shift
+         `||m_{T-1} - m_0|| / ||m_{T-1}|| <= max_rel_shift` (stops skipping low-CE boundary tokens
+         whose recurrent GDN state update actually diverges from Pass-0).
+      3. Target token is not a forbidden closure boundary (e.g. `</think>` or EOS).
+    """
+    ok = (pr_t1 == pr_fin) & (ce_t1 <= ce_fin + halt_eps)
+    rel_shift = None
+    if m0_ans is not None and mf_ans is not None:
+        mf = mf_ans.float()
+        rel_shift = (mf - m0_ans.float()).norm(dim=-1) / mf.norm(dim=-1).clamp_min(1e-6)
+        if max_rel_shift > 0.0:
+            ok = ok & (rel_shift <= max_rel_shift)
+    if tg_ans is not None:
+        for fid in forbidden_ids:
+            if fid is not None:
+                ok = ok & (tg_ans != fid)
+    return ok.float(), rel_shift
+
+
 def chunked_supervised_losses(lm, h_ans, tg_ans, kl_in_ans, t_v, t_i,
                               stop_token_id=None, t_stop_lp=None, lam_stop=0.0,
                               return_tok_stats=False):
@@ -363,6 +398,7 @@ def main():
     ap.add_argument("--skip-hidden", type=int, default=64, help="hidden width of SkipGateHead bottleneck")
     ap.add_argument("--lam-skip", type=float, default=1.0, help="BCE loss weight for SkipGateHead")
     ap.add_argument("--skip-lr", type=float, default=1.5e-3, help="learning rate for SkipGateHead")
+    ap.add_argument("--skip-max-rel-shift", type=float, default=0.0, help="if > 0, require ||m_{T-1}-m_0||/||m_{T-1}|| <= thr for SkipGateHead positive labels (prevents GDN state dilution)")
     ap.add_argument("--shared-gdn", action="store_true", help="enable Single Committed GDN State across passes (trains with parallel skip-dropout for exact B=1 T=1 skipping)")
     ap.add_argument("--skip-drop-max", type=float, default=-1.0, help="max token skip-dropout prob during --shared-gdn training (-1 = 0.35 if --shared-gdn else 0.0)")
     ap.add_argument("--skip-drop-frac", type=float, default=0.40, help="fraction of supervised microbatches applying skip-dropout (keep >=0.50 pure un-skipped)")
@@ -528,6 +564,7 @@ def main():
         lm.set_lora_requires_grad(False)
 
     stop_token_id = sp_toks["think_end_id"] if a.lam_stop > 0.0 else None
+    skip_forbidden_ids = (sp_toks.get("think_end_id"), sp_toks.get("stop_id"))
 
     log = open(f"{a.out}/log.jsonl", "a")
     meta = {
@@ -610,7 +647,7 @@ def main():
         for g, blr in zip(opt.param_groups, base_lrs):
             g["lr"] = blr * (f_lora if g["kind"] == "lora" else f_gate)
 
-        stats = {"ce": 0.0, "kl": 0.0, "ret_kl": 0.0, "halt": 0.0, "skip": 0.0, "T": [], "n_ret": 0}
+        stats = {"ce": 0.0, "kl": 0.0, "ret_kl": 0.0, "halt": 0.0, "skip": 0.0, "skip_pos": 0.0, "skip_rs": 0.0, "T": [], "n_ret": 0}
         sup_weight_sum = 0.0
         ret_weight_sum = 0.0
         halt_weight_sum = 0.0
@@ -709,14 +746,26 @@ def main():
                             pf_p.append(lgf.argmax(-1))
                         ce_t1, pr_t1 = torch.cat(c0_p), torch.cat(p0_p)
                         ce_fin, pr_fin = torch.cat(cf_p), torch.cat(pf_p)
-                        y_skip = ((pr_t1 == pr_fin) & (ce_t1 <= ce_fin + a.halt_eps)).float()
+                        y_skip, rs_tok = compute_skip_targets(
+                            pr_t1, pr_fin, ce_t1, ce_fin, a.halt_eps,
+                            m0_ans=m0[ce_mask], mf_ans=ms[-1][ce_mask],
+                            max_rel_shift=a.skip_max_rel_shift,
+                            tg_ans=tg_ans, forbidden_ids=skip_forbidden_ids,
+                        )
+                        skip_pos_val = y_skip.mean().item()
+                        skip_rs_val = (
+                            rs_tok[y_skip > 0.5].mean().item()
+                            if (rs_tok is not None and bool((y_skip > 0.5).any())) else 0.0
+                        )
                         ce_fin_mean = ce_fin.mean().item()
-                        del ms, s0_norm, sf_norm, s0_ans, sf_ans, c0_p, p0_p, cf_p, pf_p, ce_t1, pr_t1, ce_fin, pr_fin
+                        del ms, s0_norm, sf_norm, s0_ans, sf_ans, c0_p, p0_p, cf_p, pf_p, ce_t1, pr_t1, ce_fin, pr_fin, rs_tok
                     s_lg = lm.skip(m0.detach(), anchor.detach())[ce_mask]
                     s_loss = F.binary_cross_entropy_with_logits(s_lg, y_skip)
                     (a.lam_skip * s_loss * share).backward()
                     stats["ce"] += ce_fin_mean * share
                     stats["skip"] += s_loss.item() * share
+                    stats["skip_pos"] += skip_pos_val * share
+                    stats["skip_rs"] += skip_rs_val * share
                     sup_weight_sum += share
                     skip_weight_sum += share
                     del s_lg, s_loss, y_skip, kw, anchor, m0
@@ -814,18 +863,28 @@ def main():
                                 p0_parts.append(lg0.argmax(-1))
                             ce_t1 = torch.cat(c0_parts)
                             pr_t1 = torch.cat(p0_parts)
-                            y_skip = ((pr_t1 == pr_fin) & (ce_t1 <= ce_fin + a.halt_eps)).float()
+                            y_skip, rs_tok = compute_skip_targets(
+                                pr_t1, pr_fin, ce_t1, ce_fin, a.halt_eps,
+                                m0_ans=m0[ce_mask], mf_ans=ms[-1][ce_mask],
+                                max_rel_shift=a.skip_max_rel_shift,
+                                tg_ans=tg_ans, forbidden_ids=skip_forbidden_ids,
+                            )
                             del s0_norm, s0_ans, c0_parts, p0_parts, ce_t1, pr_t1
                         s_lg = lm.skip(m0.detach(), anchor.detach())[ce_mask]
                         if keep_ans is not None:
                             s_lg, y_skip = s_lg[keep_ans], y_skip[keep_ans]
+                            if rs_tok is not None:
+                                rs_tok = rs_tok[keep_ans]
                         if s_lg.numel() > 0:
                             s_loss = F.binary_cross_entropy_with_logits(s_lg, y_skip)
                             (a.lam_skip * s_loss * share).backward()
                             stats["skip"] += s_loss.item() * share
+                            stats["skip_pos"] += y_skip.mean().item() * share
+                            if rs_tok is not None and bool((y_skip > 0.5).any()):
+                                stats["skip_rs"] += rs_tok[y_skip > 0.5].mean().item() * share
                             skip_weight_sum += share
                             del s_loss
-                        del s_lg, y_skip
+                        del s_lg, y_skip, rs_tok
                     torch.autograd.backward(ms[1:], ms_grads)
                     stats.setdefault("ce_d", []).append([round(ce0.item(), 4)] + ces)
                     stats["ce"] += ce_val * share
@@ -870,7 +929,9 @@ def main():
             "kl": round(stats["kl"] / sup_weight_sum, 5) if sup_weight_sum > 0 else None,
             **({"ret_kl": round(stats["ret_kl"] / ret_weight_sum, 5)} if ret_weight_sum > 0 else {}),
             **({"halt": round(stats["halt"] / halt_weight_sum, 4)} if halt_weight_sum > 0 else {}),
-            **({"skip": round(stats["skip"] / skip_weight_sum, 4)} if skip_weight_sum > 0 else {}),
+            **({"skip": round(stats["skip"] / skip_weight_sum, 4),
+                "skip_pos": round(stats["skip_pos"] / skip_weight_sum, 4),
+                "skip_rs": round(stats["skip_rs"] / skip_weight_sum, 4)} if skip_weight_sum > 0 else {}),
             "T": stats["T"],
             **({"ce_d": stats["ce_d"]} if "ce_d" in stats else {}),
             "gn_gate": round(gn_gate, 3),
