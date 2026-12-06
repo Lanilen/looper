@@ -138,18 +138,23 @@ Architectural fix for the hybrid-GDN `B=1` `SkipGate` dilemma: instead of keepin
 - **v1 (`stage1_shared_gdn`, blind random `--skip-drop-frac 0.75 --skip-drop-max 0.50`):** Proved true `B=1` `SkipGate` wall-clock speedup (`-10.6%`: `1,989s` vs `2,226s`, zero trace bloat), but uniform skip-dropout dropped hard math/code/`</think>` tokens and regressed 4-domain macro `-9.4 pp` (`68.0% → 58.6%`, `HumanEvalFix-32` `68.8%`).
 - **v2 (`stage1_shared_gdn_v2`, easy-token-only `--skip-drop-ce 0.25 --skip-drop-frac 0.40 --skip-drop-max 0.35`, `</think>` excluded):** Stronger heads (`HaltingHead AUROC T2=0.8190 / T3=0.7672`, `SkipGateHead AUROC=0.8945`, `lora_logit_share=0.1215`, `T1 0.2117 → T2 0.1925`, latent `12.9% → 32.5%`), zero early-closure collapse, and **`-23.0%` real `B=1` wall-clock speedup**:
 
-| Domain (Greedy Think) | Vanilla Greedy | Old Stage-1 (4× GDN) | v1 Quality (`blind`) | **v2 Quality (`easy-only`)** | **v2 SkipGate (`skip85/t95`)** |
-|---|---:|---:|---:|---:|---:|
-| `GSM8K-48` (`2048`) | 60.4% (`24` cut) | 75.0% (`19` cut) | 68.8% (`19` cut) | **64.6%** (`19` cut, `2.69p`) | **62.5%** (`24` cut, `2.21p`, `49.6%` skip) |
-| `MATH-32` (`4096`) | 40.6% (`24` cut) | 53.1% (`17` cut) | 46.9% (`21` cut) | **50.0%** (`19` cut, `2.78p`) | **46.9%** (`20` cut, `2.29p`, `49.3%` skip) |
-| `MMLU-Pro-32` (`4096`) | 50.0% (`25` cut) | 59.4% (`20` cut) | 50.0% (`22` cut) | **59.4%** (`20` cut, `3.14p`) | **46.9%** (`25` cut, `2.79p`, `35.0%` skip) |
-| `HumanEvalFix-32` (`3072`) | 84.4% (`1` cut) | 84.4% (`1` cut) | 68.8% (`3` cut) | **78.1%** (`0` cut, `2.93p`) | **81.2%** (`0` cut, `491t`, `2.48p`, `44.1%` skip) |
-| **4-Domain Macro** | **58.9%** | **68.0%** | **58.6%** | **63.0%** (`+4.1 pp` vs vanilla) | **59.4%** |
+| Domain (Greedy Think) | Vanilla Greedy | Old Stage-1 (4× GDN) | v1 Quality (`blind`) | **v2 Quality (`easy-only`)** | v2 `skip85/t95` (`45–50%` skip) | **v2 `skip85/t99` (`20–35%` skip)** |
+|---|---:|---:|---:|---:|---:|---:|
+| `GSM8K-48` (`2048`) | 60.4% (`24` cut) | 75.0% (`19` cut) | 68.8% (`19` cut) | **64.6%** (`19` cut, `2.69p`) | 62.5% (`24` cut, `2.21p`) | **66.7%** (`21` cut, `2.39p`, `33.0%` skip) |
+| `MATH-32` (`4096`) | 40.6% (`24` cut) | 53.1% (`17` cut) | 46.9% (`21` cut) | **50.0%** (`19` cut, `2.78p`) | 46.9% (`20` cut, `2.29p`) | **56.2%** (`16` cut, `2.48p`, `30.8%` skip!) |
+| `MMLU-Pro-32` (`4096`) | 50.0% (`25` cut) | 59.4% (`20` cut) | 50.0% (`22` cut) | **59.4%** (`20` cut, `3.14p`) | 46.9% (`25` cut, `2.79p`) | **56.2%** (`23` cut, `2.96p`, `19.6%` skip) |
+| `HumanEvalFix-32` (`3072`) | 84.4% (`1` cut) | 84.4% (`1` cut) | 68.8% (`3` cut) | **78.1%** (`0` cut, `2.93p`) | **81.2%** (`0` cut, `2.48p`) | **78.1%** (`1` cut, `2.52p`, `35.5%` skip) |
+| **4-Domain Macro** | **58.9%** | **68.0%** | **58.6%** | **63.0%** (`+4.1 pp` vs vanilla) | 59.4% (`-3.6 pp`) | **64.3% (`+1.3 pp` *above* `SkipGate OFF`!)** |
 
+- **SkipGate Ablation (Threshold vs State-Drift Guard on `stage1_shared_gdn_v2`):**
+  - Tightening `skip_thr_think` from `0.95` (`45–50%` skip, past v2's skip-dropout density) to **`0.99`** (`20–35%` skip, zero retrain, keeping `AUROC 0.8945` logit-only head) lifted 4-domain macro by **`+4.9 pp` (`59.4% → 64.3%`)** — beating `SkipGate OFF` (`63.0%`) by **`+1.3 pp`** and setting a new Stage-1 `MATH-32` high (`56.2%`, `18/32`, `16` cut).
+  - Filtering `SkipGateHead` supervision by raw `--skip-max-rel-shift 0.12` (Arm 3) underperformed pure threshold calibration on both tested domains (`GSM8K-48`: `60.4%` vs `66.7%`; `MMLU-Pro-32`: `53.1%` vs `56.2%`) because `rel_shift` is nearly identical between settled (`0.0893`) and unsettled (`0.0894`) tokens (`AUROC 0.8945 → 0.8615`).
+  - On `MMLU-Pro-32` (`4096` cap), finished-item (`stop`) accuracy is **`100.0%`** across stock (`7/7`), v2 Quality (`12/12`), and v2 `skip85/t99` (`9/9`); all misses are 4K-cap truncations.
 - **True `B=1` Single-Stream Proof (`GSM8K-12`, `par=1`, `1920X + R9700`, v2):**
   - `SkipGate OFF` (`halt098+o015`): `8/12 (66.7%)`, `1,586` tok (`solved 1,355`), `5 cut`, `2.62` passes, **`2,327s`**
   - `SkipGate ON` (`skip85/t95+halt098+o015`): **`8/12 (66.7%)`**, **`1,442` tok** (`solved 1,140`, `-144` tok), **`4 cut`** (`-1` cut), **`2.05` passes (`55.4%` skip)**, **`1,791s` (`-23.0%` real wall-clock speedup!)**
-- **9B Dr.GRPO v2 Pipeline Validation (20 steps on v1, `MATH L1–3`, `G=8 × P=2`, pure `0/1` reward, `24.44 GiB` peak VRAM):** Step `10 → 20` `MATH-32` strict closed **`37.5% → 46.9%` (`+9.4 pp`)**, any **`43.8% → 50.0%`** (`-207` tok), `GSM8K-32` closure **`62.5% → 75.0%`**, `lora_logit_share` dropped **`0.2080 → 0.1756`**. Now running on v2 (`rlvr_drgrpo_sgdn_v2`).
+  - `SkipGate ON` (`skip85/t99+halt098+o015`): `7/12 (58.3%)`, `1,593` tok, `6 cut`, `2.28` passes (`36.6%` skip), **`2,266s`**.
+- **9B Dr.GRPO v2 (on `stage1_shared_gdn_v2`, `MATH L1–3`, `G=8 × P=2`, pure `0/1` reward, `24.46 GiB` peak VRAM):** Step `10 → 20` `MATH-32` strict closed **`40.6% → 50.0%` (`+9.4 pp`)**, any **`43.8% → 53.1%`** (`+15.6 pp` closure, `-149` tok), `GSM8K-32` `53.1% → 56.25%`, `lora_logit_share = 0.1826` (`kl = 0.0012`). Currently running steps `20 → 40`.
 
 ### Expanded Stock `Qwen3.5-9B-UD-Q4_K_XL` Baselines (ALL 11 COMPLETE — `1920X + R9700`, `temp=0.6 / top-p 0.95 / top-k 20`)
 - `AIME 2024 ×4` (32K): **66.7%** (`80/120`, mean `24,012` tok / `23,243` think, med `25,978`, solved `19,635`, 40 cut)
