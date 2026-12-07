@@ -38,6 +38,8 @@ def cmd_export_prompts(a: argparse.Namespace) -> None:
 
     out_path = Path(a.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    n_trunc = 0
+    max_ptok = 0
     with open(out_path, "w", encoding="utf-8") as fout:
         for idx, p in enumerate(probs):
             prompt_str = tok.apply_chat_template(
@@ -46,6 +48,19 @@ def cmd_export_prompts(a: argparse.Namespace) -> None:
                 enable_thinking=thinking,
                 tokenize=False,
             )
+            if a.max_prompt_tokens > 0:
+                ids = tok.encode(prompt_str, add_special_tokens=False)
+                if len(ids) > a.max_prompt_tokens:
+                    # Exact 50/50 middle-out truncation (matches official LongBench-v2 protocol
+                    # while preserving chat header at start and question/choices/think open at end).
+                    sep_ids = tok.encode("\n...\n", add_special_tokens=False)
+                    budget = a.max_prompt_tokens - len(sep_ids)
+                    head_keep = budget // 2
+                    tail_keep = budget - head_keep
+                    ids = ids[:head_keep] + sep_ids + ids[-tail_keep:]
+                    prompt_str = tok.decode(ids, skip_special_tokens=False)
+                    n_trunc += 1
+                max_ptok = max(max_ptok, len(ids))
             rec = {
                 "id": p["id"],
                 "suite": a.set,
@@ -60,7 +75,11 @@ def cmd_export_prompts(a: argparse.Namespace) -> None:
                 "seed": a.seed + idx,
             }
             fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    print(f"[EXPORT] {a.set}/{a.mode} n={len(probs)} max_new={a.max_tokens} -> {out_path}", flush=True)
+    print(
+        f"[EXPORT] {a.set}/{a.mode} n={len(probs)} max_new={a.max_tokens} "
+        f"max_ptok={max_ptok} trunc={n_trunc} -> {out_path}",
+        flush=True,
+    )
 
 
 def cmd_grade(a: argparse.Namespace) -> None:
@@ -193,6 +212,7 @@ def main() -> None:
         if name == "export-prompts":
             p.add_argument("--model", default="/mnt/md0/models/qwen3.5-9b")
             p.add_argument("--max-tokens", type=int, default=32768)
+            p.add_argument("--max-prompt-tokens", type=int, default=0)
             p.add_argument("--temp", type=float, default=0.0)
             p.add_argument("--top-p", type=float, default=0.95)
             p.add_argument("--top-k", type=int, default=20)
