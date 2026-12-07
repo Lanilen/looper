@@ -335,6 +335,8 @@ def cmd_eval(a: argparse.Namespace) -> None:
             device=a.device,
         )
         kit = PantheonKit.load(a.bundle, device=a.device)
+        if a.no_depth_head:
+            kit.has_trained_depth = False
         bkw = {
             "T": a.T,
             "halt_thr": a.halt_thr,
@@ -469,7 +471,8 @@ def main() -> None:
     p_e.add_argument("--halt-thr", type=float, default=0.98)
     p_e.add_argument("--omega", type=float, default=0.15)
     p_e.add_argument("--skip-thr", type=float, default=0.85)
-    p_e.add_argument("--skip-thr-think", type=float, default=0.99)
+    p_e.add_argument("--skip-thr-think", type=float, default=0.995)
+    p_e.add_argument("--no-depth-head", action="store_true", help="force deterministic depth_back=0 (latest thought unit)")
     p_e.add_argument("--seed", type=int, default=0)
     p_e.add_argument("--out", required=True)
     p_e.add_argument("--device", default="cuda")
