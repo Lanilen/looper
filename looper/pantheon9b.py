@@ -248,8 +248,8 @@ def cmd_train(a: argparse.Namespace) -> None:
         try:
             from pantheon.export_gguf import export_pantheon_gguf
 
-            gguf_path = bundle_dir / "pantheon9b.gguf"
-            export_pantheon_gguf(bundle_dir, gguf_path)
+            gguf_path = bundle_dir / "qwen35-9b-pantheon-v2.gguf"
+            export_pantheon_gguf(bundle_dir, gguf_path, anchor_layer=11, monitor_layer=19, base_name="Qwen3.5-9B")
             summary["gguf_path"] = str(gguf_path)
             print(f"[EXPORT_GGUF] Wrote {gguf_path} ({gguf_path.stat().st_size / 1024:.1f} KiB)", flush=True)
         except Exception as e:
