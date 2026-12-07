@@ -5,7 +5,7 @@ set -uo pipefail
 labjob_begin "9B Full-Kit 128K-context LongBench-v2 eval (short-32 + medium-32, 32K output)" "/mnt/md0/models/Qwen3.5-9B-GGUF/Qwen3.5-9B-UD-Q4_K_XL.gguf"
 d=$(labjob_dir)
 labjob_code "looper" "$HOME/src/looper"
-labjob_code "llama-loop-pantheon-preview" "$HOME/src/llama-loop-pantheon-preview"
+labjob_code "llama-loop-9b-fast" "$HOME/src/llama-loop-9b-fast"
 labjob_file loop_sidecar "/mnt/md0/looper-runs/qwen35-9b/rlvr_drgrpo_sgdn_v2_skip/qwen35-9b-loop-drgrpo-v2.gguf"
 labjob_file pantheon_sidecar "/mnt/md0/looper-runs/qwen35-9b/pantheon_v2/bundle/qwen35-9b-pantheon-v2.gguf"
 
@@ -14,11 +14,12 @@ set -euo pipefail
 d=$1
 cd ~/src/looper
 export VK_DRIVER_FILES="$HOME/mesa/26.2/share/vulkan/icd.d/radeon_icd.x86_64.json"
+export GGML_VK_SPIN_WAIT=2000
 dev=$(~/localcoder/cards.py --env | sed -n "s/^${CARD_0^^}=//p")
 [ -n "$dev" ] || { echo "no Vulkan device for $CARD_0"; exit 1; }
-echo "$(date '+%F %T') card=$CARD_0 (${CARD_PCI_0:-?}) dev=$dev"
+echo "$(date '+%F %T') card=$CARD_0 (${CARD_PCI_0:-?}) dev=$dev GGML_VK_SPIN_WAIT=$GGML_VK_SPIN_WAIT"
 
-BIN="$HOME/src/llama-loop-pantheon-preview/build-vk/bin"
+BIN="$HOME/src/llama-loop-9b-fast/build-vk/bin"
 export LD_LIBRARY_PATH="$BIN:${LD_LIBRARY_PATH:-}"
 
 GGUF="/mnt/md0/models/Qwen3.5-9B-GGUF/Qwen3.5-9B-UD-Q4_K_XL.gguf"
