@@ -381,7 +381,7 @@ def cmd_eval(a: argparse.Namespace) -> None:
                     "closed_by_delphi": bool(res.closed_by_supervisor),
                     "elapsed_s": round(time.time() - t0, 2),
                 }
-                ok, detail = grade_one_task((a.set, prob, rec))
+                ok, detail = grade_one_task((a.set, rec, prob))
                 rec["ok"] = bool(ok)
                 rec["detail"] = detail
                 fout.write(json.dumps(rec) + "\n")
