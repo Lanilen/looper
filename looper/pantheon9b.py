@@ -113,7 +113,11 @@ def cmd_harvest(a: argparse.Namespace) -> None:
     feat_dir.mkdir(parents=True, exist_ok=True)
     pool = load_pool_by_domain(a.pool)
 
-    my_spec = balanced_shard_spec(DODEKATHEON_SPEC, a.shard_idx, a.num_shards)
+    if a.domains:
+        wanted = {x.strip() for x in a.domains.split(",") if x.strip()}
+        my_spec = [x for x in DODEKATHEON_SPEC if x[0] in wanted]
+    else:
+        my_spec = balanced_shard_spec(DODEKATHEON_SPEC, a.shard_idx, a.num_shards)
     pending = []
     for god, dom, _ in my_spec:
         fp = feat_dir / f"features_{god}_{dom}.pt"
@@ -420,6 +424,7 @@ def main() -> None:
     p_h.add_argument("--features-dir", required=True)
     p_h.add_argument("--shard-idx", type=int, default=0)
     p_h.add_argument("--num-shards", type=int, default=1)
+    p_h.add_argument("--domains", default="", help="optional comma-separated god names to harvest (overrides shard)")
     p_h.add_argument("--n-deep", type=int, default=24)
     p_h.add_argument("--n-fast", type=int, default=16)
     p_h.add_argument("--min-cap", type=int, default=1024)
