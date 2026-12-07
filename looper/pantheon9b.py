@@ -277,7 +277,7 @@ def cmd_train(a: argparse.Namespace) -> None:
 
 
 def cmd_eval(a: argparse.Namespace) -> None:
-    from eval.eval9b import grade_one, load_benchmark
+    from eval.eval9b import grade_one_task, load_benchmark
     from pantheon import LooperBackend, PantheonKit
 
     preempted = [False]
@@ -381,7 +381,7 @@ def cmd_eval(a: argparse.Namespace) -> None:
                     "closed_by_delphi": bool(res.closed_by_supervisor),
                     "elapsed_s": round(time.time() - t0, 2),
                 }
-                ok, detail = grade_one(a.set, prob, rec)
+                ok, detail = grade_one_task((a.set, prob, rec))
                 rec["ok"] = bool(ok)
                 rec["detail"] = detail
                 fout.write(json.dumps(rec) + "\n")
