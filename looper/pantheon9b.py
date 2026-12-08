@@ -223,7 +223,7 @@ def _harvest_traces_v2(
         find_all_strict_contradictions,
         infer_rewind_depth,
     )
-    from pantheon.features import pack_scalars
+    from pantheon.types import pack_scalars
     from pantheon.training.harvest import _char_to_tok_idx, _has_repetition_stall, compute_adaptive_cap
 
     dev = backend.device
