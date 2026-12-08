@@ -1,7 +1,7 @@
-# u/claude/p_pantheon9b_v21_train: Merge apollo shards, train 9B Pantheon v2.1 (with 12-domain router refit), export qwen35-9b-pantheon-v2_1.gguf, and verify test-pantheon
+# u/claude/p_pantheon9b_v21_train: Merge apollo + artemis/hephaestus code-aug shards, train 9B Pantheon v2.1 (with augmented 12-domain router refit), export qwen35-9b-pantheon-v2_1.gguf, and verify test-pantheon
 set -uo pipefail
 . ~/lab-jobs/lib/labjob.sh
-labjob_begin "9B Pantheon v2.1 train + 12-domain router refit + GGUF export" "/mnt/md0/models/qwen3.5-9b"
+labjob_begin "9B Pantheon v2.1 train + augmented 12-domain router refit + GGUF export" "/mnt/md0/models/qwen3.5-9b"
 d=$(labjob_dir)
 labjob_code "looper" "$HOME/src/looper"
 labjob_code "pantheon" "$HOME/src/pantheon"
@@ -13,53 +13,60 @@ d=$1
 cd ~/src/looper
 export PYTHONPATH="$HOME/src/pantheon:$HOME/src/looper:${PYTHONPATH:-}"
 ROOT=/mnt/md0/looper-runs/qwen35-9b/pantheon_v2_1
-FEAT="$ROOT/features"
-OLD_FEAT=/mnt/md0/looper-runs/qwen35-9b/pantheon_v2/features
+FEAT="$ROOT/features_merged"
 BUNDLE="$ROOT/bundle"
 mkdir -p "$FEAT" "$BUNDLE"
 
-echo "$(date '+%F %T') === Merge apollo shards + link unchanged 9 domains ==="
+echo "$(date '+%F %T') === Merge apollo + artemis/hephaestus code-aug + link unchanged 9 domains ==="
 bash ~/src/looper/bin/looper-env - << 'PYEOF'
 import os, torch
 from pathlib import Path
 
 old_f = Path("/mnt/md0/looper-runs/qwen35-9b/pantheon_v2/features")
 new_f = Path("/mnt/md0/looper-runs/qwen35-9b/pantheon_v2_1/features")
+aug_f = Path("/mnt/md0/looper-runs/qwen35-9b/pantheon_v2_1/features_aug")
+out_f = Path("/mnt/md0/looper-runs/qwen35-9b/pantheon_v2_1/features_merged")
+out_f.mkdir(parents=True, exist_ok=True)
 
-# Merge apollo: old 24 + s0 + s1 (dedup by id)
-merged = []
-seen = set()
-for p in [old_f / "features_apollo_math.pt", new_f / "features_apollo_math_s0.pt", new_f / "features_apollo_math_s1.pt"]:
-    if not p.exists():
-        print(f"WARN missing {p}")
-        continue
-    trs = torch.load(str(p), map_location="cpu", weights_only=False)
-    for t in trs:
-        tid = str(t.get("id", ""))
-        if tid and tid in seen:
+def merge_save(sources, dst_name):
+    merged, seen = [], set()
+    for p in sources:
+        if not p.exists():
+            print(f"WARN missing {p}")
             continue
-        seen.add(tid)
-        merged.append(t)
-out_ap = new_f / "features_apollo_math.pt"
-torch.save(merged, str(out_ap.with_suffix(".pt.tmp")))
-os.replace(out_ap.with_suffix(".pt.tmp"), out_ap)
-print(f"Merged apollo: {len(merged)} unique traces -> {out_ap}")
+        trs = torch.load(str(p), map_location="cpu", weights_only=False)
+        for t in trs:
+            tid = str(t.get("id", ""))
+            if tid and tid in seen:
+                continue
+            seen.add(tid)
+            merged.append(t)
+    dst = out_f / dst_name
+    torch.save(merged, str(dst.with_suffix(".pt.tmp")))
+    os.replace(dst.with_suffix(".pt.tmp"), dst)
+    print(f"Merged {dst_name}: {len(merged)} unique traces")
 
-# Link unchanged 9 domains
+merge_save([old_f / "features_apollo_math.pt", new_f / "features_apollo_math_s0.pt", new_f / "features_apollo_math_s1.pt"], "features_apollo_math.pt")
+merge_save([new_f / "features_artemis_code_algo.pt", aug_f / "features_artemis_code_algo.pt"], "features_artemis_code_algo.pt")
+merge_save([new_f / "features_hephaestus_code_swe.pt", aug_f / "features_hephaestus_code_swe.pt"], "features_hephaestus_code_swe.pt")
+
 for f in sorted(old_f.glob("features_*.pt")):
     if any(k in f.name for k in ("artemis", "hephaestus", "apollo")):
         continue
-    dst = new_f / f.name
-    if not dst.exists():
-        os.symlink(str(f), str(dst))
-        print(f"Linked {f.name}")
+    dst = out_f / f.name
+    if dst.is_symlink() or dst.exists():
+        dst.unlink()
+    os.symlink(str(f), str(dst))
+    print(f"Linked {f.name}")
 PYEOF
 
-echo "$(date '+%F %T') === Train 9B Pantheon v2.1 + 12-domain Router Refit + GGUF Export ==="
+ANCHORS="$ROOT/router_anchors_aug.pt"
+[ -f "$ANCHORS" ] || ANCHORS="$ROOT/router_anchors.pt"
+echo "$(date '+%F %T') === Train 9B Pantheon v2.1 + 12-domain Router Refit ($ANCHORS) + GGUF Export ==="
 bash ~/src/looper/bin/looper-env -m looper.pantheon9b train \
   --features-dir "$FEAT" \
   --bundle-out "$BUNDLE" \
-  --router-anchors "$ROOT/router_anchors.pt" \
+  --router-anchors "$ANCHORS" \
   --gguf-name qwen35-9b-pantheon-v2_1.gguf \
   --val-frac 0.25 \
   --epochs-olympus 18 --epochs-spec 12 --epochs-done 18 \
