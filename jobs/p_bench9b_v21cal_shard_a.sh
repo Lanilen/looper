@@ -4,7 +4,7 @@ set -uo pipefail
 labjob_begin "9B Full-Kit v2.1 Calibrated Shard A: Q4 Final-400 (MATH+GSM) + Full BF16 (MATH-500 500 + MBPP+ 378)" "/mnt/md0/models/Qwen3.5-9B-GGUF/Qwen3.5-9B-BF16.gguf"
 d=$(labjob_dir)
 labjob_code "looper" "$HOME/src/looper"
-labjob_code "llama-loop-9b-v2-thr" "$HOME/src/llama-loop-9b-v2-thr"
+labjob_code "llama-loop-9b-v2" "$HOME/src/llama-loop-9b-v2"
 labjob_file loop_sidecar "/mnt/md0/looper-runs/qwen35-9b/rlvr_drgrpo_sgdn_v2_skip/qwen35-9b-loop-drgrpo-v2.gguf"
 labjob_file pantheon_sidecar "/mnt/md0/looper-runs/qwen35-9b/pantheon_v2_1/bundle/qwen35-9b-pantheon-v2_1-cal.gguf"
 
@@ -19,7 +19,7 @@ dev=$(~/localcoder/cards.py --env | sed -n "s/^${CARD_0^^}=//p")
 [ -n "$dev" ] || { echo "no Vulkan device for $CARD_0"; exit 1; }
 echo "$(date '+%F %T') card=$CARD_0 (${CARD_PCI_0:-?}) dev=$dev"
 
-BIN="$HOME/src/llama-loop-9b-v2-thr/build-vk/bin"
+BIN="$HOME/src/llama-loop-9b-v2/build-vk/bin"
 export LD_LIBRARY_PATH="$BIN:${LD_LIBRARY_PATH:-}"
 
 GGUF_Q4="/mnt/md0/models/Qwen3.5-9B-GGUF/Qwen3.5-9B-UD-Q4_K_XL.gguf"
