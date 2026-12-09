@@ -5,6 +5,8 @@ language:
 license: mit
 base_model:
   - Qwen/Qwen3.5-9B
+base_model_relation: adapter
+library_name: gguf
 tags:
   - looped-transformer
   - recurrent-depth

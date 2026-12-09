@@ -26,8 +26,25 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 CARD_DIR = Path(__file__).resolve().parent
+
+
+def find_looper_root(override: str | None = None) -> Path:
+    cands: list[Path] = []
+    if override:
+        cands.append(Path(override).expanduser().resolve())
+    cands.extend([
+        CARD_DIR.parents[1],
+        Path("/srv/work/src/looper"),
+        Path.home() / "src" / "looper",
+    ])
+    for cand in cands:
+        if (cand / "docs" / "assets").is_dir():
+            return cand
+    return cands[0]
+
+
+REPO_ROOT = find_looper_root()
 
 DEFAULT_SOURCES = {
     "gguf/qwen35-9b-loop-drgrpo-v2.gguf": Path("/mnt/md0/looper-runs/qwen35-9b/rlvr_drgrpo_sgdn_v2_skip/qwen35-9b-loop-drgrpo-v2.gguf"),
