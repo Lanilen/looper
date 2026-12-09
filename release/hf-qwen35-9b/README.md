@@ -8,6 +8,7 @@ base_model:
 base_model_relation: adapter
 library_name: gguf
 tags:
+  - bicameral
   - looped-transformer
   - recurrent-depth
   - adaptive-compute
@@ -23,7 +24,11 @@ tags:
 pipeline_tag: text-generation
 ---
 
-# Qwen3.5-9B Looper + Pantheon Sidecar Kit (`9B Full-Kit`)
+<p align="center">
+  <img src="assets/qwen_bicameral.png" alt="qwen-3.5-9B-Bicameral" width="320" />
+</p>
+
+# qwen-3.5-9B-Bicameral
 
 **Lightweight recurrent-depth (`0.19%` params) + metacognitive supervision sidecars for a 100% frozen `Qwen/Qwen3.5-9B` backbone — native `llama.cpp` GGUF v3 & PyTorch.**
 

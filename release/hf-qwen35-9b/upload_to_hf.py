@@ -7,11 +7,11 @@ SAFETY GUARDRAILS:
   - Never prints or copies tokens/secrets (uses standard huggingface_hub auth from ~/.cache/huggingface/token or HF_TOKEN).
 
 Usage (dry-run verification):
-    python release/hf-qwen35-9b/upload_to_hf.py --repo-id Lanilen/Qwen3.5-9B-Looper-Pantheon
+    python upload_to_hf.py --repo-id Lanilen/qwen-3.5-9B-Bicameral
 
 Usage (actual upload after final v2.1 results are filled in and owner approves):
-    python release/hf-qwen35-9b/upload_to_hf.py \
-        --repo-id Lanilen/Qwen3.5-9B-Looper-Pantheon \
+    python upload_to_hf.py \
+        --repo-id Lanilen/qwen-3.5-9B-Bicameral \
         --stage-dir /mnt/md0/looper-runs/qwen35-9b/hf_stage \
         --execute
 """
@@ -90,10 +90,22 @@ def audit_card(readme_path: Path, allow_pending: bool) -> list[str]:
     return errs
 
 
+def find_logo() -> Path:
+    for cand in (
+        CARD_DIR / "assets" / "qwen_bicameral.png",
+        Path("/srv/work/src/bicameral/qwen_bicameral.png"),
+        REPO_ROOT / "release" / "hf-qwen35-9b" / "assets" / "qwen_bicameral.png",
+    ):
+        if cand.is_file():
+            return cand
+    return CARD_DIR / "assets" / "qwen_bicameral.png"
+
+
 def collect_files() -> list[tuple[str, Path]]:
     items: list[tuple[str, Path]] = [
         ("README.md", CARD_DIR / "README.md"),
         ("LICENSE", CARD_DIR / "LICENSE"),
+        ("assets/qwen_bicameral.png", find_logo()),
     ]
     for name in ASSET_NAMES:
         items.append((f"assets/{name}", REPO_ROOT / "docs" / "assets" / name))
@@ -111,10 +123,10 @@ def collect_files() -> list[tuple[str, Path]]:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--repo-id", required=True, help="Target Hugging Face model repo ID (e.g. Lanilen/Qwen3.5-9B-Looper-Pantheon)")
+    ap.add_argument("--repo-id", required=True, help="Target Hugging Face model repo ID (e.g. Lanilen/qwen-3.5-9B-Bicameral)")
     ap.add_argument("--stage-dir", default="/mnt/md0/looper-runs/qwen35-9b/hf_stage", help="Local staging directory")
     ap.add_argument("--private", action="store_true", help="Create repo as private if it does not exist")
-    ap.add_argument("--commit-message", default="Upload Qwen3.5-9B Looper + Pantheon v2.1 sidecar kit")
+    ap.add_argument("--commit-message", default="Upload qwen-3.5-9B-Bicameral sidecar kit")
     ap.add_argument("--allow-pending", action="store_true", help="Allow '[PENDING' placeholders during dry-run checks")
     ap.add_argument("--execute", action="store_true", help="Actually upload to Hugging Face (default is dry-run only)")
     a = ap.parse_args()
