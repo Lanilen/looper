@@ -6,13 +6,13 @@ Compact reference for continuing experiments on the looped `Qwen3.5-0.8B` model 
 
 ## 1. Where Everything Lives
 
-All paths below are identical on **`perseus`** and mirrored to **`Kallista`** (via `looper-mirror.timer`, every 15 min).
+All paths below are identical on **`1920X + R9700`** and mirrored to **`14600KF + RTX 4070 Ti`** (via `looper-mirror.timer`, every 15 min).
 
 ### Code & Python Environments
-- **Repo:** `/srv/work/src/looper` (git remote `lab` = `xandros-claude:/srv/lab/git/looper.git`; sync to `perseus` via `git push perseus-claude:src/looper main:refs/heads/from-kallista`).
+- **Repo:** `/srv/work/src/looper` (git remote `lab` = `storage-host:/srv/lab/git/looper.git`; sync to `1920X + R9700` via `git push workstation-r9700:src/looper main:refs/heads/from-14600KF + RTX 4070 Ti`).
 - **Python venvs:**
-  - `perseus`: `~/venvs/loop/bin/python` (PyTorch + ROCm 7.14 + `transformers 5.24.1` + `fla`). **Always invoke via `~/src/looper/bin/looper-env` inside `card run --task loop9b`** — it pins `ROCR_VISIBLE_DEVICES` to the granted card, sets `LOOPER_SHIFT_CONV=1` (avoids MIOpen bf16 depthwise `conv1d` fault on RDNA4), and keeps `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False`.
-  - `Kallista` (CPU smoke tests only; all GPU looper runs go on `perseus`): `~/venvs/loop/bin/python` with `LOOPER_DEVICE=cpu CUDA_VISIBLE_DEVICES=""`.
+  - `1920X + R9700`: `~/venvs/loop/bin/python` (PyTorch + ROCm 7.14 + `transformers 5.24.1` + `fla`). **Always invoke via `~/src/looper/bin/looper-env` inside `card run --task loop9b`** — it pins `ROCR_VISIBLE_DEVICES` to the granted card, sets `LOOPER_SHIFT_CONV=1` (avoids MIOpen bf16 depthwise `conv1d` fault on RDNA4), and keeps `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False`.
+  - `14600KF + RTX 4070 Ti` (CPU smoke tests only; all GPU looper runs go on `1920X + R9700`): `~/venvs/loop/bin/python` with `LOOPER_DEVICE=cpu CUDA_VISIBLE_DEVICES=""`.
 
 ### Base Weights (`Qwen/Qwen3.5-0.8B`, BF16, 1.7 GB)
 - **Path:** `/mnt/md0/models/qwen3.5-0.8b`
@@ -97,6 +97,6 @@ When the **Driver** drafts tokens `t0 → t1`, the **Navigator** inspects/critiq
 ---
 
 ## 4. Lab Rules Reminder for the New Session
-- Run all GPU workloads on **`perseus`** via Windmill jobs (`jobs/sub.sh`, `jobs/wait.sh`) inside `card run --task loop9b` using `~/src/looper/bin/looper-env` (never run GPU looper jobs on Kallista's Ti without explicit owner go).
-- Check `card status` before submitting on `perseus` (do not submit during an active `fork-check` demand or owner hold).
+- Run all GPU workloads on **`1920X + R9700`** via Windmill jobs (`jobs/sub.sh`, `jobs/wait.sh`) inside `card run --task loop9b` using `~/src/looper/bin/looper-env` (never run GPU looper jobs on 14600KF + RTX 4070 Ti's Ti without explicit owner go).
+- Check `card status` before submitting on `1920X + R9700` (do not submit during an active `fork-check` demand or owner hold).
 - Never delete or overwrite existing `/mnt/md0/looper-train/` or `/mnt/md0/evals*` files (especially quarantined `/mnt/md0/evals-quarantine/gpqa/`).

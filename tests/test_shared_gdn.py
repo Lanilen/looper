@@ -6,6 +6,8 @@ from pathlib import Path
 
 import torch
 
+# Ensure repo root is on sys.path even without PYTHONPATH=.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 # Reuse the tiny hybrid KV+GDN mock backbone from sibling repo for zero-download CPU tests
 sys.path.insert(0, str(Path("/srv/work/src/loopexit")))
 from tests.mock_backbone import MockCausalLM, MockCache, MockTokenizer  # noqa: E402

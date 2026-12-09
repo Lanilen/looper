@@ -1,3 +1,10 @@
 __pycache__/
+*.py[cod]
 *.safetensors
+*.gguf
+*.pt
+*.pt.tmp
+*.egg-info/
+.pytest_cache/
 runs/
+scratch/

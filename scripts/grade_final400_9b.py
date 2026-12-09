@@ -88,6 +88,20 @@ def grade_arm(out_dir: Path, prefix: str, suites_data: dict[str, list], max_new:
             for c in CUTOFFS
             if c <= max_new
         }
+        buckets = {}
+        for label, lo, hi, cut_only in (
+            ("0-2K", 0, 2048, False),
+            ("2K-4K", 2048, 4096, False),
+            ("4K-8K", 4096, 8192, False),
+            ("8K-16K", 8192, 16384, False),
+            ("16K-32K", 16384, 32768, False),
+            ("32K_cut", 32768, 10**9, True),
+        ):
+            if cut_only:
+                grp = [x for x in recs if not x["finished"]]
+            else:
+                grp = [x for x in recs if x["finished"] and lo < x["n_tok"] <= hi]
+            buckets[label] = {"ok": sum(x["ok"] for x in grp), "n": len(grp)}
         suite_results[sname] = {
             "n": n,
             "ok": sum(x["ok"] for x in recs),
@@ -108,6 +122,7 @@ def grade_arm(out_dir: Path, prefix: str, suites_data: dict[str, list], max_new:
             "tok_s": round(tot_fwd / max(tot_s, 1e-6), 1),
             "wall_m": round(tot_s / 60.0, 1),
             "by_cutoff": cuts,
+            "by_bucket": buckets,
         }
     return suite_results
 
@@ -143,6 +158,13 @@ def print_table(label: str, res: dict[str, dict]) -> None:
             ma = sum(r["by_cutoff"][c]["acc"] for r in res.values()) / 4.0
             mc = sum(r["by_cutoff"][c]["closed"] for r in res.values()) / 4.0
             print(f"  <={int(c):5d}: acc={ma*100:5.1f}%  closed={mc*100:5.1f}%")
+        print("\nMarginal correctness by finished-length bucket (all 400):")
+        for b in ("0-2K", "2K-4K", "4K-8K", "8K-16K", "16K-32K", "32K_cut"):
+            bok = sum(r["by_bucket"][b]["ok"] for r in res.values())
+            bn = sum(r["by_bucket"][b]["n"] for r in res.values())
+            pct = f"{100.0 * bok / bn:5.1f}%" if bn else "    -"
+            per_s = "  ".join(f"{s}:{res[s]['by_bucket'][b]['ok']}/{res[s]['by_bucket'][b]['n']}" for s in SUITES)
+            print(f"  {b:<8}: {bok:3d}/{bn:<3d} ({pct})  |  {per_s}")
 
 
 def main() -> None:
@@ -154,7 +176,11 @@ def main() -> None:
     out_dir = Path(a.dir)
     suites_data = _load_reserved_suites(limit=100)
     report = {}
-    for prefix, label in (("base", "9B Baseline (HF Recommended Thinking, Q4_K_XL)"), ("fullkit", "9B Full-Kit (Loop v2 + Pantheon v2 + Delphi, temp=0 pp=0, Q4_K_XL)")):
+    for prefix, label in (
+        ("base", "9B Baseline (HF Recommended Thinking, Q4_K_XL)"),
+        ("fullkit", "9B Full-Kit v2 (Loop v2 + Pantheon v2 + Delphi, temp=0 pp=0, Q4_K_XL)"),
+        ("fullkit_v21", "9B Full-Kit v2.1 (Loop v2 + Pantheon v2.1 + code-splice-only + rw-temp, Q4_K_XL)"),
+    ):
         r = grade_arm(out_dir, prefix, suites_data)
         if r:
             report[prefix] = r

@@ -1,30 +1,141 @@
-# looper
+# Looper
 
-Looped recurrent depth for Qwen3.5-architecture models (the recipe of jasontitus/loopedqwen, MIT, ported to PyTorch):
-a frozen base, layers [core_start, core_end) run T times a token through a trained adapter (gated workspace entry,
-cross-pass mixers, per-pass LoRA, coda LoRA), LoopCD and other nudges at inference. Target: a looped thinking 9B on one
-8 GB RX 480, depth up to 5 (more if it pays) with an early exit. An experiment, not part of the fork yet.
+**Recurrent-depth loop adapters with Gamma-law two-tier early exit, Single Committed GDN State, and outcome-based Dr.GRPO v2 RLVR for frozen LLMs.**
 
-## Docs
-- [docs/RESULTS.md](docs/RESULTS.md): where it stands, conclusions and tables. Start here.
-- [docs/PLAN.md](docs/PLAN.md): the plan, the 8 GB fit, depth, exits, nudges, doomloops.
-- [docs/PORT.md](docs/PORT.md): the architecture and training recipe as ported.
-- [docs/LOG.md](docs/LOG.md): the dated record of every run.
+Looper attaches a lightweight (~0.19% parameter) recurrent-depth sidecar to a **completely frozen** base language model. Instead of scaling parameters or fine-tuning the whole backbone, a macro-block-aligned middle core runs `1..T` passes per token — dynamically skipping trivial boilerplate at `T=1`, exiting settled tokens early at `T=2/3`, and spending full `T=4` compute only on genuinely ambiguous reasoning tokens.
 
-## Code
-- `looper/model.py`: the wrapper (`LoopedQwen35`); `LoopConfig.for_model` scales the 27B's split.
-- `looper/train.py`: the trainer (direct tasks or self-distilled traces; `--control`, `--momentum`, `--anytime`,
-  `--max-tokens`). `looper/traces.py`: self-distilled shortest-correct thinking traces.
-- `looper/generate.py`: batched sampling with a cache per pass, nudges, the simulated exit.
-- `looper/evalgen.py` (accuracy and thinking by depth, strict scoring, per-item rows), `evalnudge.py` (readout nudges,
-  exits, momentum), `evalcurve.py` (teacher-forced curve by task length), `uncapped.py` (accuracy on items every run
-  finished). `looper/tasks.py`: the synthetic tasks.
-- `tests/`: stock logits at T=1 and with an untrained adapter at every T, gradients, save/load (CPU by default:
-  hides fla and the GPU); the cached generation against HF's (GPU, inside a broker grant only).
+Built and verified on hybrid Gated DeltaNet + Full-Attention models (`Qwen3.5-9B`, `Qwen3.5-0.8B`) with a clean backbone abstraction for standard dense CausalLMs (e.g., upcoming `Qwen 4 4B`), native GGUF v3 sidecar export, and an optimized `llama.cpp` Vulkan runtime. Designed to pair with [Pantheon](../pantheon) (macro-level contradiction rewind & Delphi convergence control) for a full micro + macro adaptive reasoning stack.
 
-## Lab
-- `eval/evalrun.py`: the 9B baseline harness against llama-server (AIME 2025, LiveCodeBench v6; full answers kept).
-- `jobs/`: every job as submitted. `jobs/sub.sh NAME` submits jobs/NAME.sh to Windmill (`TAG=perseus` for perseus,
-  default kallista); `jobs/wait.sh ID` waits for it. Kallista jobs run on the 4070 Ti through the broker task
-  `loop-dev`, perseus jobs through `loop9b`. Results: Kallista `~/lab-results/preview/<job id>/`, perseus job dirs and
-  `/mnt/md0/evals/runs/`.
+---
+
+## Architecture at a Glance
+
+```
+                         frozen prelude [0 .. core_start)
+                                       │
+                                    anchor
+                                       ▼
+                        ┌─── Pass 0: stock core [core_start .. core_end) ───┐
+                        │                    │                               │
+                        │                   m_0                              │
+                        │                    ▼                               │
+                        │       ┌── SkipGateHead(m_0, anchor) ──┐            │
+                        │       │  p_skip >= skip_thr?          │            │
+                        │       │   YES (T=1 fast path)         │ NO         │
+                        │       │   commit S_t^(0), skip core   ▼            │
+                        │       │              WorkspaceEntry(m_{p-1}, anchor)
+                        │       │                       │                    │
+                        │       │              Pass p = 1..T-1:              │
+                        │       │              restore S_{t-1} (shared GDN)  │
+                        │       │              Mixer + Pass-Invariant LoRA   │
+                        │       │                       │                    │
+                        │       │                      m_p                   │
+                        │       │                       ▼                    │
+                        │       │         HaltingHead(m_p, m_{p-1}, p)       │
+                        │       │         p_halt >= halt_thr OR p == T-1?    │
+                        │       │                       │ YES                │
+                        │       │         commit S_t^(p*) once               │
+                        │       │         <think>-gated LoopCD(m_p, m_{p-1}) │
+                        │       └──────────┬────────────┘                    │
+                        └──────────────────┼─────────────────────────────────┘
+                                           ▼
+                       frozen coda [core_end .. n_layers) + coda_lora
+                                           │
+                                        logits
+```
+
+- **Zero base-weight drift:** Base weights stay 100% frozen (and run natively at `Q4_K_XL` in `llama.cpp` with a 34 MiB FP16 loop sidecar + 35 MiB CPU Pantheon sidecar = **5.7 GiB total** for 9B).
+- **Zero-init identity:** Every gate and `lora_b` starts at zero, so an untrained adapter reproduces the exact stock model at any `T`.
+- **Single Committed GDN State (`--shared-gdn`):** One canonical recurrent state per GDN layer (4× smaller recurrent cache, bit-exact `B=1` vs. batched parity).
+
+---
+
+## Headline Results (`Qwen3.5-9B-UD-Q4_K_XL`, `1920X + R9700`, `llama.cpp` Vulkan, `f16` KV)
+
+Controlled 400-problem reserved benchmark (`MATH-500 [0:100]`, `GSM8K [0:100]`, `BBH tracking_shuffled_objects [64:164]`, `MBPP+ [104:204]`, `32,768` token cap, exact `bicameral` grader) comparing stock `Qwen3.5-9B-UD-Q4_K_XL` at official Hugging Face recommended thinking settings against **Full-Kit v2** (`Loop Dr.GRPO v2 + SkipGate + Pantheon v2 + Delphi`, greedy `temp=0, pp=0`):
+
+| Suite (`n=100` each) | Stock HF Baseline (`Q4_K_XL`) | **Full-Kit v2 (`Q4_K_XL`, `t=0`)** | Token Reduction (Mean / Median) | Wall Time (Base → Full-Kit) |
+|---|---:|---:|---:|---:|
+| **`MATH-500`** | 88.0% (`9,405` / `6,147` tok) | **88.0%** (`6,226` / `2,830` tok) | **−33.8%** / **2.2× shorter** | 196.8m → 208.0m |
+| **`GSM8K`** | 96.0% (`3,983` / `2,321` tok) | **94.0%** (`2,450` / `1,216` tok) | **−38.5%** / **1.9× shorter** | 81.7m → **77.4m** |
+| **`BBH`** | 100.0% (`2,946` / `2,455` tok) | **100.0%** (`1,409` / `1,286` tok) | **−52.2%** / **1.9× shorter** | 59.5m → **40.4m** |
+| **`MBPP+`** | 81.0% (`6,892` / `3,471` tok) | **87.0% (+6.0 pp)** (`2,692` / `663` tok) | **−60.9%** / **5.2× shorter** | 144.8m → **84.1m** |
+| **MACRO (`n=400`)** | **91.25%** (`365/400`, `5,806` tok) | **92.25% (+1.0 pp)** (`369/400`, `3,194` tok) | **−45.0% tokens** | 482.8m → **409.9m (−15.1% faster!)** |
+
+### Accuracy by Token Budget Cutoff (Macro across all 400)
+
+| Budget Cutoff | Stock HF Baseline | **Full-Kit v2** | Delta |
+|---|---:|---:|---:|
+| **`<= 2,048` tokens** | 31.75% | **73.00%** | **+41.25 pp** |
+| **`<= 4,096` tokens** | 56.00% | **83.50%** | **+27.50 pp** |
+| **`<= 8,192` tokens** | 80.75% | **87.75%** | **+7.00 pp** |
+| **`<= 16,384` tokens** | 88.75% | **91.75%** | **+3.00 pp** |
+| **`<= 32,768` tokens** | 91.25% | **92.25%** | **+1.00 pp** |
+
+- **Faster end-to-end than stock:** Running ~2.15 looped passes + Pantheon + Delphi at **50–58 tok/s** (optimized `llama-loop-9b-v2`, 2.3× faster than initial `llama.cpp` port and 8.2× faster than PyTorch BF16) finishes **72.9 minutes faster** than 80 tok/s stock `Q4_K_XL` because it solves problems in **45% fewer tokens**.
+- **Pure-recurrence causal proof (Looper standalone, no Pantheon):** A matched-data, matched-LoRA 1-pass control (`ctrl_T1L_mixed`, lower static CE `0.1893`) scored **+0.0 pp over stock** on both `GSM8K-48` (`60.4%`) and `MATH-500-32` (`40.6%`), while Looper (`lora_logit_share = 10.8%`, **89.2% pure recurrence**) jumped **+14.6 pp on GSM8K (`75.0%`)** and **+12.5 pp on MATH-500 (`53.1%`)**.
+
+---
+
+## Documentation Map
+
+| Document | What It Covers |
+|---|---|
+| **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** | `LoopedQwen35`, macro-block partitioning, `WorkspaceEntry`, `Mixer`, `--no-rem` pass invariance, `--shared-gdn` Single Committed GDN State, easy-token skip-dropout, backbone abstraction, two-stage backward, and `llama.cpp` speed optimizations |
+| **[docs/GAMMA_AND_EARLY_EXIT.md](docs/GAMMA_AND_EARLY_EXIT.md)** | **Deep dive:** Empirical Discretized Gamma settling-depth law (`-8,331 BIC` vs Geometric on decision tokens), Two-Tier Early Exit (`SkipGateHead` + `HaltingHead`), threshold calibration, exit-depth `<think>`-gated `LoopCD`, and micro→macro Pantheon telemetry |
+| **[docs/TRAINING.md](docs/TRAINING.md)** | End-to-end training manual: Stage-1 mixed curriculum + LoRA freeze, Stage-2 Dr.GRPO v2 outcome RLVR, Stage-2b frozen `--skip-only` re-fit, settling audit, and GGUF v3 export |
+| **[docs/EVOLUTION_LOGLINE.md](docs/EVOLUTION_LOGLINE.md)** | Full chronological R&D logline from Prototype #1 to Final — including **10 Clean Negatives & Dead Ends** with exact methodology, numbers, and why each was rejected |
+| **[docs/DATA_AND_REQUIREMENTS.md](docs/DATA_AND_REQUIREMENTS.md)** | Software/hardware requirements, 13-gram + entry-point decontamination protocol, exact dataset sources, and **Looper vs. Pantheon data differences** |
+| **[docs/models/](docs/models/README.md)** | Per-model directory (`qwen35-9b.md`, `qwen35-08b.md`, `qwen4-4b.md`) detailing exact data, architecture, training, and inference differences per model |
+| **[docs/RESULTS.md](docs/RESULTS.md)** | Full benchmark tables (all 11 stock baselines, Stage-1/2 ablations, `LongBench-v2`, Final-400) |
+| **[docs/REVIEW_2026-12-02.md](docs/REVIEW_2026-12-02.md)** | Archived Dec 2 forensic audit that uncovered the early 0.8B LoRA hijack & format/shortcut illusions |
+
+---
+
+## Repository Layout
+
+```
+looper/
+├── looper/                  # Core Python package
+│   ├── model.py             # LoopedQwen35, LoopConfig, WorkspaceEntry, Mixer, LoRALinear, HaltingHead, SkipGateHead, loopcd
+│   ├── backbones.py         # Model-agnostic BackboneAdapter (Qwen35Backbone + StandardCausalBackbone)
+│   ├── train.py             # Stage-1 mixed staged-loop trainer, two-stage exact backward, --shared-gdn skip-dropout, --skip-only
+│   ├── rlvr.py              # Stage-2 Dr.GRPO v2 outcome RLVR trainer (chunked LM-head, CPU stem cache, verifiable grading)
+│   ├── generate.py          # Batched + B=1 cached generation with Single Committed GDN State, SkipGate, HaltingHead, LoopCD
+│   ├── evalsettle.py        # Pure-stdlib MLE + AIC/BIC settling-depth fitter (Geometric, Poisson, NegBin, Discretized Gamma)
+│   ├── prep9b.py            # 13-word shingle + entry-point benchmark decontamination pool builder
+│   ├── distill9b.py         # Self-distillation trace generator (sharded, verifiable)
+│   ├── pantheon9b.py        # 9B Pantheon v2/v2.1 code-aware trace harvester, 12-domain router refitter, and trainer
+│   ├── llama_eval9b.py      # Prompt exporter & grader bridge for llama-pantheon-eval (Q4_K_XL / 128K middle-out)
+│   └── tasks.py             # Shortcut-free synthetic direct latent tasks (chain_sum, machine_v2, pointer, py_trace)
+├── configs/                 # Per-model environment profiles (qwen35-9b.env, qwen4-4b.template.env)
+├── scripts/                 # Standalone helpers (grade_final400_9b.py, build_code_aug_pool.py)
+├── eval/                    # Benchmark harnesses (eval9b.py, evalrun.py)
+├── tests/                   # Zero-GPU CPU unit tests (test_model, test_settle, test_rlvr, test_shared_gdn)
+├── docs/                    # Architecture, Gamma/Exit, Training, Evolution Logline, Data & per-model specs
+└── jobs/                    # Reproducible lab job scripts
+```
+
+---
+
+## Quickstart
+
+```bash
+# 1. Install (after installing PyTorch for your CUDA or ROCm GPU)
+pip install -e ".[eval]"
+
+# 2. Run all CPU unit tests (zero GPU required)
+for t in tests/test_model.py tests/test_settle.py tests/test_rlvr.py tests/test_shared_gdn.py; do
+    CUDA_VISIBLE_DEVICES="" python "$t"
+done
+
+# 3. Audit empirical settling-depth distribution (Gamma vs Geometric BIC + SkipGate Pareto)
+python -m looper.evalsettle \
+    --model /path/to/Qwen3.5-9B \
+    --adapter /path/to/adapter.safetensors \
+    --traces /path/to/traces9b.jsonl --val-traces 80 \
+    --t-max 4 --max-len 4096 --eps "0.05,0.02,0.10" \
+    --out settle_audit.json
+```
+
+See [docs/TRAINING.md](docs/TRAINING.md) and [docs/DATA_AND_REQUIREMENTS.md](docs/DATA_AND_REQUIREMENTS.md) for full dataset preparation, Stage-1 / Dr.GRPO v2 / SkipGate training commands, and `llama.cpp` GGUF v3 deployment.

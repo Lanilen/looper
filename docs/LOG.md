@@ -50,7 +50,7 @@ A calibrated MTP head should get that back to about base or better. The win has 
 (-50% halves an answer's wall time even at 18 tok/s).
 
 ## What it takes
-1. Download Qwen/Qwen3.5-9B BF16 (18 GB) to perseus md0 (the user's go).
+1. Download Qwen/Qwen3.5-9B BF16 (18 GB) to 1920X + R9700 md0 (the user's go).
 2. Baseline: stock 9B on our eval (accuracy, thinking tokens, capped and uncapped).
 3. Trainer: port train_loop.py (MLX) to PyTorch ROCm on an R9700 (pmoe venv /mnt/md0/pmoe/venv); HF transformers'
    qwen3_5 gives the torch layers; repo's vllm_looped_qwen38/modeling_looped_qwen3_5.py is a torch reference of the loop.
@@ -83,8 +83,8 @@ A calibrated MTP head should get that back to about base or better. The win has 
   (layer 10 norm differs). So its stock MTP drafts for the old trunk; the recipe recalibrates MTP anyway (start from it).
 - Card's scores are thin: MMLU-CoT 0.546 -> 0.751 (base 0.546 is implausibly low: likely cut-off/format failures; strict
   0.251), gsm8k 0.885 -> 0.870. Card warns of over-long deliberation: more for the loop to cut. Check with our own
-  baseline: distill vs the Qwen3.5-9B UD-Q4_K_XL already on perseus, both at the same quant (we convert the distill).
-- ON PERSEUS 12-01 11:36: /mnt/md0/models/qwen3.8-9b-distill (Windmill 01a22e97-489d; model.safetensors 19,306,305,296 bytes).
+  baseline: distill vs the Qwen3.5-9B UD-Q4_K_XL already on 1920X + R9700, both at the same quant (we convert the distill).
+- ON 1920X + R9700 12-01 11:36: /mnt/md0/models/qwen3.8-9b-distill (Windmill 01a22e97-489d; model.safetensors 19,306,305,296 bytes).
 
 ## Baseline (started 12-01 ~11:55)
 - GGUFs (p_l9_prep 01a22e9e-0eba): Qwen3.8-9B-Distill BF16 18.4 GB (394 tensors, MTP as blk.32 nextn), Q8_0 9.8 GB,
@@ -130,7 +130,7 @@ A calibrated MTP head should get that back to about base or better. The win has 
   3-5 61.7-64.4 vs 60.6; 6-8 45.6-48.3 vs 45.6; 9-10 33.9-35.6 vs 35.0; 11-13 34.4-37.8 vs 34.4; 14-16 26.7-30.6 vs 28.9.
   The loop adapter's own T1L matches its T2-T5 too. So on the 0.8B with direct-answer latent tasks, depth adds nothing
   beyond fine-tuning, in range or beyond it. Not a verdict on the recipe: their gains were thinking-mode traces on a
-  27B (fewer thinking tokens); the 9B on perseus with self-distilled thinking traces is the real test.
+  27B (fewer thinking tokens); the 9B on 1920X + R9700 with self-distilled thinking traces is the real test.
 
 ## Cumulative nudging (the user 12-01: "what happens if the transitions ... keep getting nudged by omega or a variable factor")
 - = over-relaxation / momentum of the pass iteration: each pass starts from m_p + w_p (m_p - m_{p-1}) instead of m_p
@@ -205,8 +205,8 @@ code answers are far shorter: solved ones 4.3k tokens mean vs 17.2k).
 - 12-01 the user: "If the final quant test confirms, guess we stick to qwen 3.5. we'll need the original 16, and you
   can delete the 3.8 distill. Looks like they over promised and under delivered". Plan when d38q4 (01a22eb9-a614)
   finishes: if the distill Q4 is not better than stock 3.5 UD-Q4_K_XL (LCB 52.6%, AIME 60.8%): submit
-  jobs/p_dl_q35.sh (Qwen/Qwen3.5-9B BF16 c2022362, 19.3 GB -> perseus /mnt/md0/models/qwen3.5-9b), then delete
-  /mnt/md0/models/qwen3.8-9b-distill on perseus (50 GB: safetensors + BF16/Q8/Q4 GGUFs) and Kallista (5.5 GB Q4).
+  jobs/p_dl_q35.sh (Qwen/Qwen3.5-9B BF16 c2022362, 19.3 GB -> 1920X + R9700 /mnt/md0/models/qwen3.5-9b), then delete
+  /mnt/md0/models/qwen3.8-9b-distill on 1920X + R9700 (50 GB: safetensors + BF16/Q8/Q4 GGUFs) and 14600KF + RTX 4070 Ti (5.5 GB Q4).
   The eval answers in /mnt/md0/evals/runs/d38* stay.
 - 12-01 the user: "15 = 1 + 2 + 4 + 8 ... a clean nudge spread over first loop + 4 extra loops. Or a learned or
   adjusted curve nudge instead of a fixed one?" Added to evalnudge (looper above, picked up by k_loop08t3's and
@@ -236,8 +236,8 @@ The user: "consolidate into one location and split results". docs/ (RESULTS, PLA
 harness), jobs/ (every job script, sub.sh, wait.sh). ~/ClaudeCode/looped-9b is a link here.
 
 ## 12-01 ~21:45: ROCm check on an R9700 FAILED (p_loop_check 01a230c6-cdd8): the 0.8B jobs stay on the Ti
-The user: "move the queued 0.8B jobs to perseus" / "test that it runs first before changing the queue". Set up:
-looper synced to perseus, ~/venvs/loop (torch 2.15.0+rocm7.14, transformers 5.24.1, fla 0.6.0 on triton-rocm 3.9.0,
+The user: "move the queued 0.8B jobs to 1920X + R9700" / "test that it runs first before changing the queue". Set up:
+looper synced to 1920X + R9700, ~/venvs/loop (torch 2.15.0+rocm7.14, transformers 5.24.1, fla 0.6.0 on triton-rocm 3.9.0,
 Windmill 01a230c3), bin/looper-env (the granted card only: ROCR_VISIBLE_DEVICES from CARD_PCI_0 + rocm-hide-gpus),
 the 0.8B, k_loop08t3's traces and adapters in /mnt/md0/loop08/t3. Result in a loop9b grant (card r9700):
 - passes: the device and fla import; tests/test_model.py on the GPU (stock logits at T=1, untrained adapter at every
@@ -246,12 +246,12 @@ the 0.8B, k_loop08t3's traces and adapters in /mnt/md0/loop08/t3. Result in a lo
   init) gives 2.42, so a kernel returns NaN intermittently; then training dies with hipErrorLaunchFailure (a GPU fault),
   and in a fresh process MIOpen fails on the DeltaNet short conv (naive_conv_..._ushort = bf16 conv1d).
 - Suspects: fla's Triton kernels on gfx1201 (padding / longer sequences), MIOpen's bf16 conv1d. This blocks the 9B
-  trainer on perseus too (PLAN step 3), so it needs debugging before then. Prepared, not submitted: jobs/p_loop08a.sh,
-  jobs/p_loop08t3s.sh (perseus versions of the two queued jobs).
+  trainer on 1920X + R9700 too (PLAN step 3), so it needs debugging before then. Prepared, not submitted: jobs/p_loop08a.sh,
+  jobs/p_loop08t3s.sh (1920X + R9700 versions of the two queued jobs).
 
-## 12-01 ~22:30: ROCm training FIXED; the anytime job moved to perseus
+## 12-01 ~22:30: ROCm training FIXED; the anytime job moved to 1920X + R9700
 The user: "Yes, debug it". tests/rocm_diag.py (Windmill 01a230e3), one process per switch, on the R9700:
-- PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (bin/looper-env had set it, as on Kallista): training step 1 gives
+- PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True (bin/looper-env had set it, as on 14600KF + RTX 4070 Ti): training step 1 gives
   a NaN gradient (kl 4.97), then "Memory Fault ... faulting addr: 0x0" in a reduce kernel. THE cause.
 - expandable_segments:False: everything clean, fla Triton + MIOpen conv included; no NaN, run-to-run identical.
   (The first check's NaN/launch failure/MIOpen errors were this fault and its aftermath.)
@@ -260,7 +260,7 @@ The user: "Yes, debug it". tests/rocm_diag.py (Windmill 01a230e3), one process p
 - bin/looper-env on ROCm now defaults to expandable segments off + the shift conv (looper 823d309).
 Full check rerun (01a230e6-181b) passes: tests, 30 training steps plain and --anytime, a tiny generated table.
 Speed: ~8 s a step on the R9700 vs ~5.7 on the 4070 Ti (same settings; the Ti is faster for the 0.8B).
-Moved: k_loop08a (cancelled on Kallista) -> p_loop08a 01a230f2-6164 on perseus (loop9b, card r9700). k_loop08t3s
+Moved: k_loop08a (cancelled on 14600KF + RTX 4070 Ti) -> p_loop08a 01a230f2-6164 on 1920X + R9700 (loop9b, card r9700). k_loop08t3s
 stays on the Ti (short; runs right after k_loop08t3), so the two run in parallel.
 
 ## 12-01 23:12: k_loop08t3 nudge stage (loop adapter, 90 test tasks 3-8 steps, 4,096 cap, LOOSE scoring)
@@ -291,17 +291,17 @@ Checks on CPU, no GPU:
   every table), then the loop-vs-control direct smoke again on them.
 
 ## 12-02: trusted benchmarks (the user: "let's download and run those")
-- Data (p_dl_bench 01a2315a, perseus, copied to Kallista /mnt/md0/evals): openai/gsm8k main (740312ad), MATH-500
+- Data (p_dl_bench 01a2315a, 1920X + R9700, copied to 14600KF + RTX 4070 Ti /mnt/md0/evals): openai/gsm8k main (740312ad), MATH-500
   (6e4ed1a2), EleutherAI/hendrycks_math train (21a56338), lukaemon/bbh tracking_shuffled_objects (982bb89f);
-  reasoning-gym 0.1.25 + math-verify 0.9.0 in ~/venvs/loop on both. (The Kallista submission sat behind its two
-  Ti-held Windmill slots: a lesson for small jobs, perseus has 4 slots.)
+  reasoning-gym 0.1.25 + math-verify 0.9.0 in ~/venvs/loop on both. (The 14600KF + RTX 4070 Ti submission sat behind its two
+  Ti-held Windmill slots: a lesson for small jobs, 1920X + R9700 has 4 slots.)
 - looper.bench (5f3088b + seeds fix): sources gsm8k:train/test, math:train (L1-3, 3,502), math500 (L1-3, 238),
   bbh_track (750), rg:train/val/test (chain_sum, string_manipulation, family_relationships; shortcut floors 2/29/29%).
   Checkers: GSM8K numeric on the last \boxed (else last number), MATH math-verify, BBH last (X), RG exact. Every gold
   answer checks right, no junk does. CAUGHT: Reasoning Gym seeds item k from seed + k, so test seeds 101/202/303 put
   every test item inside train; splits now 10M seeds apart (0 of 900 overlap). GSM8K test/train: 0 overlap.
 - Jobs: k_rg_direct 01a2315d-d9bb (Ti, queued behind k_loop08t3 / t3s): loop vs control, 1,500 steps on 6,000 RG
-  items, teacher-forced eval on 900 RG test + 750 BBH. p_think_bench 01a2315d-db37 (perseus R9700): traces on 1,500
+  items, teacher-forced eval on 900 RG test + 750 BBH. p_think_bench 01a2315d-db37 (1920X + R9700): traces on 1,500
   GSM8K + 1,500 MATH train problems, loop + control 400 steps, generated table on 300 GSM8K test + 238 MATH-500 at T1,
   T2, T3, T5, T1L, then the finished-in-every-run subset. p_loop08a (anytime on the old puzzles) cancelled after its
   training (in its table stage) to free the card: rerun the anytime arm on the new data later.
@@ -324,7 +324,7 @@ looper.evalnudge now takes --source (bench sources) and compares every variant i
 same items (right only with the variant / only at T5, exact two-sided sign test: the variants share most answers, so
 the paired test sees far smaller effects than two separate accuracies); LOOPER_DEVICE=cpu dry run (4 items, 24 tokens)
 ran end to end. jobs/wait.sh takes a check count (default 12 h).
-Job p_nudge_bench 01a231b9-b613-41ff-24c3-bbec468c61c0 (perseus): waits, holding no card, for p_think_bench's loop
+Job p_nudge_bench 01a231b9-b613-41ff-24c3-bbec468c61c0 (1920X + R9700): waits, holding no card, for p_think_bench's loop
 adapter, then on an R9700 runs 12 variants on the same 300 GSM8K test + 238 MATH-500 items as p_think_bench's table:
 T5, T3+cd0.15, T5+cd0.15, exits at two step thresholds (plain, +cd0.15, +aitken0.3), T5+mom0.15, T5+dbl0.15,
 T5+aitken0.3; then looper.uncapped. Estimate ~40-80 min a variant (the Ti did 90 items in ~9 min a variant).
@@ -333,10 +333,10 @@ T5+aitken0.3; then looper.uncapped. Estimate ~40-80 min a variant (the Ti did 90
 Qwen3.8 distill Q4_K_M: AIME 63/120 = 52.5% (median 31,320 tokens, 56 cut), LCB 71/175 = 40.6% (easy 40/43, medium
 24/52, hard 7/80; 61 cut). Stock 3.5 UD-Q4_K_XL: 60.8% / 52.6%. Doomloops (tail >50% repeated 64-char chunks, the 12-01
 rule, which reproduces d38q8 2/22 and q35q4 0/11): AIME 2, LCB 31, all at the cap, none right. Per the user's 12-01
-condition: Qwen/Qwen3.5-9B BF16 download p_dl_q35 01a231ca-a741-c753-0412-9e1b1917e06c (perseus
-/mnt/md0/models/qwen3.5-9b, revision c2022362); /mnt/md0/models/qwen3.8-9b-distill deleted on perseus (50 GB: HF
-safetensors + BF16/Q8_0/Q4_K_M GGUFs) and Kallista (5.5 GB Q4_K_M). Eval answers kept in /mnt/md0/evals/runs/d38q*.
-- 12-02 02:31: p_dl_q35 done: /mnt/md0/models/qwen3.5-9b on perseus, 19.33 GB, 4 shards, 775 tensors (15 MTP), all shards present.
+condition: Qwen/Qwen3.5-9B BF16 download p_dl_q35 01a231ca-a741-c753-0412-9e1b1917e06c (1920X + R9700
+/mnt/md0/models/qwen3.5-9b, revision c2022362); /mnt/md0/models/qwen3.8-9b-distill deleted on 1920X + R9700 (50 GB: HF
+safetensors + BF16/Q8_0/Q4_K_M GGUFs) and 14600KF + RTX 4070 Ti (5.5 GB Q4_K_M). Eval answers kept in /mnt/md0/evals/runs/d38q*.
+- 12-02 02:31: p_dl_q35 done: /mnt/md0/models/qwen3.5-9b on 1920X + R9700, 19.33 GB, 4 shards, 775 tensors (15 MTP), all shards present.
 
 ## 12-02 03:08: k_rg_direct done: Reasoning Gym + BBH tracking, direct answers, loop vs control (Ti)
 1,500 steps on 6,000 RG train items each (loop 1,892 s, control 1,458 s); teacher-forced exact match on 300 RG test items
@@ -360,11 +360,11 @@ chance 33/20/14%.
   transfer from RG training (at or below chance for both): uninformative here.
 - Past 2 passes: flat to slightly worse (T2 41.3, T5 40.9).
 
-## 12-02 08:25: all looper runs on perseus from here; mirrored to Kallista
-The user: "We'll be running everything on perseus so I can use kallista for other stuff ... make sure all the stuff
-that's on perseus is also mirrored on kallista". bin/mirror-perseus copies to the same paths on Kallista: every
+## 12-02 08:25: all looper runs on 1920X + R9700 from here; mirrored to 14600KF + RTX 4070 Ti
+The user: "We'll be running everything on 1920X + R9700 so I can use 14600KF + RTX 4070 Ti for other stuff ... make sure all the stuff
+that's on 1920X + R9700 is also mirrored on 14600KF + RTX 4070 Ti". bin/mirror-1920X + R9700 copies to the same paths on 14600KF + RTX 4070 Ti: every
 ~/lab-results/preview job folder that mentions the looper or the 9B evals (results, tables, traces, adapters) and
-/mnt/md0/evals (datasets + 9B eval answers); adds and updates only, model weights not copied. Kallista systemd user
+/mnt/md0/evals (datasets + 9B eval answers); adds and updates only, model weights not copied. 14600KF + RTX 4070 Ti systemd user
 timer looper-mirror.timer runs it every 15 min (first run: 17 job folders, 9 s).
 
 ## 12-02: p_gen_check: ROCm generation is fine; the stock 0.8B doomloops on GSM8K when thinking
@@ -380,7 +380,7 @@ on GSM8K (the puzzles: 114/150 cut). p_think_bench will end with ~60 traces of 3
 
 The user found several defects in the implementation on review; results from it are not to be trusted.
 Cancelled p_think_bench (01a2315d-db37-710d-7a31-0de509f41638) and p_nudge_bench
-(01a231b9-b613-41ff-24c3-bbec468c61c0); perseus cards free, no processes left. Nothing further queued.
+(01a231b9-b613-41ff-24c3-bbec468c61c0); 1920X + R9700 cards free, no processes left. Nothing further queued.
 Numbers in RESULTS.md stand only until the defects are known and judged.
 
 ## 2026-12-02 (afternoon): Review defects fixed, 0.8B mechanical verification & learned early exit PASSED
@@ -400,7 +400,7 @@ Numbers in RESULTS.md stand only until the defects are known and judged.
 ## 2026-12-02 (evening) – 2026-12-03: Clean 9B pool + self-distillation complete; multi-model & settling-depth notes
 - **`p_prep_9b_pool` (`01a23435`, CPU):** Built `/mnt/md0/looper-train/pool9b.jsonl` (**5,737** machine-verifiable prompts: 3,000 math, 2,137 code, 600 ARC-Challenge; **0 surviving overlaps** against all 11 indexed eval sets = 15,810 eval items incl. quarantined GPQA Diamond hashed in memory only). Caught & removed 16 exact + 5 shingle `hendrycks_math`↔`MMLU-Pro`, 17 `MATH-500`, 13 `AIME 24/25`, 29 `AceCode`↔`HumanEval+/MBPP+` entry-point collisions, and 131 `TACO`↔`LCB v6` 13-gram overlaps.
 - **`eval/eval9b.py` (`4c0254e`, `d6462ec`):** Unified 10-benchmark harness (`aime24`, `aime25`, `math500`, `gsm8k`, `lcb`, `humanevalp`, `mbppp`, `humanevalfix`, `mmlu_pro` stratified 500, quarantined `gpqa` 198 with hard `/mnt/md0/evals-quarantine/` path guard + `chmod 600` + opaque-ID-only logging) supporting both `--backend server` and `--backend hf` (with `--omega`, comma-separated `--momentum` schedules, `--exit-tau`, `--halt-thr`). All 10 loaders/graders self-tested PASS.
-- **`p_distill_9b_s0` (`01a2343a-a7e9`) & `p_distill_9b_s1` (`01a2343a-a955`), 2× R9700:** Completed cleanly (`exit=0`) with **1,913 / 5,737 (33.3%)** strictly verified, untruncated `<4K`-token on-policy `Qwen3.5-9B` traces (`941` shard 0 + `972` shard 1; ~91% `<think>`, ~9% Direct; ~38% Math / ~38% Code / ~24% Science). `perseus` placed on owner hold for polaris catch-up benchmarks.
+- **`p_distill_9b_s0` (`01a2343a-a7e9`) & `p_distill_9b_s1` (`01a2343a-a955`), 2× R9700:** Completed cleanly (`exit=0`) with **1,913 / 5,737 (33.3%)** strictly verified, untruncated `<4K`-token on-policy `Qwen3.5-9B` traces (`941` shard 0 + `972` shard 1; ~91% `<think>`, ~9% Direct; ~38% Math / ~38% Code / ~24% Science). `1920X + R9700` placed on owner hold for polaris catch-up benchmarks.
 - **Design note — empirical token settling-depth distribution (2026-12-03):** Before assuming a depth-sampling or halting prior (e.g., for depth extension past `T=4`), measure the empirical per-token oracle settling depth on held-out 9B traces (overall, `<think>` vs final answer, high- vs low-entropy tokens, and by difficulty tier) and fit **Geometric vs Shifted Poisson vs Negative Binomial / discretized Gamma** by MLE/BIC and dispersion ($\mathrm{Var}/\text{Mean}$ of $T-1$). Also test adding contraction ratio $d_p / d_{p-1}$ to `HaltingHead`, evaluating a $T=1$ skip gate for boilerplate tokens, and testing shared-cache vs per-pass-cache decode for true per-token early exit.
 - **Design note — multi-model pre-flight reusability (upcoming Qwen 4 4B, 2026-12-03):** A looped **Qwen 4 4B** at Q6_K/Q8_0 (~3.5–4.5 GB) fits on an 8 GB card with ample room for large KV/recurrent caches. Structure `looper` and `/mnt/md0/` so pre-flight work transfers cleanly across model families:
   1. **Model-independent shared assets:** `/mnt/md0/evals/`, `/mnt/md0/evals-quarantine/`, and the decontaminated verifiable prompt pool (`pool9b.jsonl` → treat/symlink as shared `pools/pool_v1.jsonl` + `.audit.json`; `prep9b.py` has zero model coupling).

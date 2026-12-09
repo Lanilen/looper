@@ -48,7 +48,10 @@ def merge_save(sources, dst_name):
 
 merge_save([old_f / "features_apollo_math.pt", new_f / "features_apollo_math_s0.pt", new_f / "features_apollo_math_s1.pt"], "features_apollo_math.pt")
 merge_save([new_f / "features_artemis_code_algo.pt", aug_f / "features_artemis_code_algo.pt"], "features_artemis_code_algo.pt")
-merge_save([new_f / "features_hephaestus_code_swe.pt", aug_f / "features_hephaestus_code_swe.pt"], "features_hephaestus_code_swe.pt")
+# Note: keep clean Nemotron Code hephaestus (64 code-struct traces, 26 strict events);
+# bugfix prompts trigger false positives on CONTRADICTION_PATTERNS '\bbug\b' in trace labeling,
+# while router_anchors_aug.pt cleanly incorporates all 87 bugfix prompts for routing.
+merge_save([new_f / "features_hephaestus_code_swe.pt"], "features_hephaestus_code_swe.pt")
 
 for f in sorted(old_f.glob("features_*.pt")):
     if any(k in f.name for k in ("artemis", "hephaestus", "apollo")):

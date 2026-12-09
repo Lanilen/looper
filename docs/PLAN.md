@@ -44,7 +44,7 @@ without MTP. The win has to come from fewer thinking tokens and an early exit ke
 ## Steps
 1. Baselines on our eval (done for the distill and stock 3.5 Q4).
 2. The PyTorch trainer (looper) on the 0.8B on the 4070 Ti: smoke tests, thinking traces, nudges, exits (in progress).
-3. Download Qwen/Qwen3.5-9B BF16 to perseus; self-distil thinking traces with llama.cpp; train on an R9700 (check
+3. Download Qwen/Qwen3.5-9B BF16 to 1920X + R9700; self-distil thinking traces with llama.cpp; train on an R9700 (check
    fla/Triton under ROCm on gfx1201 first).
 4. Go/no-go: T=1 vs T=3/5 against a no-loop control on AIME/LCB before any engine work.
 5. Engine: a qwen35 loop arch in the fork after inkling2_loop (per-pass KV / DeltaNet slots, the adapter, LoopCD,

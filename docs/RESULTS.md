@@ -1,11 +1,47 @@
-# Looped Qwen3.5: results so far
+# Looped Qwen3.5: Results
 
-> **2026-12-02 update:** The pre-review 0.8B tables below are historical only (invalidated by the implementation defects documented in [REVIEW.md](../REVIEW.md)). All defects are now fixed (`f2186a3`..`4e2b088`) and verified on `perseus`; clean post-fix 0.8B mechanical verification results appear first below, and the project is moving to `Qwen3.5-9B`.
+> **2026-12-09 update:** Controlled 400-problem (`100 × 4`, 32K) `Q4_K_XL` Full-Kit v2 vs. HF-recommended Baseline benchmark, `LongBench-v2 128K`, and `llama-loop-9b-v2` (`52.5 tok/s`) results added at the top. Historical pre-review 0.8B tables at the bottom are kept strictly for record ([REVIEW_2026-12-02.md](REVIEW_2026-12-02.md)).
 
-Current conclusions first; the tables below them; the full dated record in [LOG.md](LOG.md), the design in
-[PLAN.md](PLAN.md) and [PORT.md](PORT.md). Updated 2026-12-02.
+See [README.md](../README.md) for overview, [ARCHITECTURE.md](ARCHITECTURE.md), [GAMMA_AND_EARLY_EXIT.md](GAMMA_AND_EARLY_EXIT.md), [TRAINING.md](TRAINING.md), [EVOLUTION_LOGLINE.md](EVOLUTION_LOGLINE.md), and [DATA_AND_REQUIREMENTS.md](DATA_AND_REQUIREMENTS.md).
 
-## Post-review 0.8B mechanical verification (2026-12-02, `perseus` R9700)
+---
+
+## Qwen3.5-9B Full-Kit v2 vs. HF Baseline (`Q4_K_XL`, `1920X + R9700`, `llama-loop-9b-v2`, 2026-12-08)
+
+Controlled 400-problem reserved benchmark (`MATH-500 [0:100]`, `GSM8K [0:100]`, `BBH tracking_shuffled_objects [64:164]`, `MBPP+ [104:204]`, `-c 34816`, `f16` KV, `max_new = 32,768`, exact `bicameral` grader) on `Qwen3.5-9B-UD-Q4_K_XL.gguf` (`5.6 GiB`) + `qwen35-9b-loop-drgrpo-v2.gguf` (`34 MiB` FP16 VRAM) + `qwen35-9b-pantheon-v2.gguf` (`35 MiB` CPU L3):
+
+| Suite (`n=100`) | Arm | Acc (`32K`) | Fin OK | Cuts | Delphi OK | Tok Mean / Med | tok/s | Wall |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`MATH-500`** | Baseline (HF) | 88.0% (`88/100`) | 88 / 94 | 6 | — | 9,405 / 6,147 | 79.6 | 196.8m |
+| | **Full-Kit v2 (`t=0, pp=0`)** | **88.0%** (`88/100`) | **88 / 95** | **5** | 77 / 84 (91.7%) | **6,226 / 2,830** | 49.9 | 208.0m |
+| **`GSM8K`** | Baseline (HF) | **96.0%** (`96/100`) | 96 / 99 | 1 | — | 3,983 / 2,321 | 81.3 | 81.7m |
+| | **Full-Kit v2 (`t=0, pp=0`)** | 94.0% (`94/100`) | 94 / 97 | 3 | 59 / 61 (96.7%) | **2,450 / 1,216** | 52.8 | **77.4m** |
+| **`BBH`** | Baseline (HF) | 100.0% (`100/100`) | 100 / 100 | 0 | — | 2,946 / 2,455 | 82.5 | 59.5m |
+| | **Full-Kit v2 (`t=0, pp=0`)** | **100.0%** (`100/100`) | **100 / 100** | **0** | 50 / 50 (100%) | **1,409 / 1,286** | 58.1 | **40.4m** |
+| **`MBPP+`** | Baseline (HF) | 81.0% (`81/100`) | 81 / 88 | 12 | — | 6,892 / 3,471 | 79.4 | 144.8m |
+| | **Full-Kit v2 (`t=0, pp=0`)** | **87.0% (+6.0 pp)** (`87/100`) | **87 / 95** | **5** | 35 / 40 (87.5%) | **2,692 / 663** | 53.4 | **84.1m** |
+| **MACRO (`400`)** | **Baseline (HF)** | 91.25% (`365/400`) | 365 / 381 (95.8%) | 19 | — | 5,806 | ~80.2 | 482.8m |
+| | **Full-Kit v2 (`t=0, pp=0`)** | **92.25% (+1.0 pp)** (`369/400`) | **369 / 387 (95.3%)** | **13** | **221 / 235 (94.0%)** | **3,194 (−45.0%)** | ~52.0 | **409.9m (−15.1%)** |
+
+### Cumulative Budget Cutoffs & Marginal Length-Bucket Breakdown (`n=400`)
+
+| Budget Cutoff | Baseline Acc | Full-Kit v2 Acc | Delta | Finished Bucket | Baseline (`ok/n`) | Full-Kit v2 (`ok/n`) |
+|---|---:|---:|---:|---|---:|---:|
+| **`<= 2,048`** | 31.75% | **73.00%** | **+41.25 pp** | **`0–2K`** | 127 / 133 (95.5%) | **292 / 301 (97.0%)** |
+| **`<= 4,096`** | 56.00% | **83.50%** | **+27.50 pp** | **`2K–4K`** | 97 / 98 (99.0%) | **42 / 46 (91.3%)** |
+| **`<= 8,192`** | 80.75% | **87.75%** | **+7.00 pp** | **`4K–8K`** | 99 / 102 (97.1%) | **17 / 18 (94.4%)** |
+| **`<= 16,384`** | 88.75% | **91.75%** | **+3.00 pp** | **`8K–16K`** | 32 / 35 (91.4%) | **16 / 20 (80.0%)** |
+| **`<= 32,768`** | 91.25% | **92.25%** | **+1.00 pp** | **`16K–32K`** | 10 / 13 (76.9%) | **2 / 2 (100.0%)** |
+| | | | | **`32K_cut`** | 0 / 19 (0.0%) | **0 / 13 (0.0%)** |
+
+### Additional Uncapped 32K / 128K `Q4_K_XL` 9B Full-Kit v2 Verifications (`1920X + R9700`)
+- **BF16 ↔ `Q4_K_XL` parity (`GSM8K-32`, 2K cap):** PyTorch BF16 `26/32 (81.2%, fin_ok=26/26, 24 Delphi, 6.6 tok/s)` vs. `llama.cpp` `Q4_K_XL` `26/32 (81.2%, fin_ok=26/26, 24 Delphi, 22.8 tok/s)` → `llama-loop-9b-v2` **`28/32 (87.5%, 27/27 fin_ok, 52.5 tok/s)`**.
+- **Uncapped 32K 4-Domain Canary (`n=32` each):** `GSM8K-32` **`96.9%`** (`31/32`, `0` cut), `MATH-32` **`100.0%`** (`32/32`, `0` cut), `HumanEvalFix-32` **`81.2%`** (`26/32`, `0` cut), `MMLU-Pro-32` **`75.0%`** (`24/32`, `19/19` Delphi right, `4` temp-0 cuts) → **`88.3%` macro (`+14.9 pp` over 2K–4K cap)**.
+- **`LongBench-v2` 128K Context (`-c 163840`, 32K cap):** `short-32` **`17/32 = 53.1%`** (`fin_ok=17/30`, `2` cut, `6,413` tok, `19` Delphi, `32.2 tok/s` — up from `3.1%` 2K PyTorch Think); `medium-32` **`9/32 = 28.1%`** (`fin_ok=7/17`, `15` cuts under `temp=0, pp=0`).
+
+---
+
+## Post-review 0.8B mechanical verification (2026-12-02, `1920X + R9700`)
 Fixes landed (`f2186a3`, `4e2b088`): supervised KL masked strictly to tail ≤256 **answer** tokens (`0.5 * lam_kl`) + 25% general retention stream (`lam_kl`); name-based no-weight-decay for all norms/gates/2D pass-rem tables; separate gradient clipping for gates vs LoRA vs halting head; `LoopCD` and early-exit prefill guard + `in_think` gating; aligned macro-block `coda_lora_layers` (`4` on 9B); `--scale-ranks` (`r=4, m=32` on 0.8B); detached `prev` in `--anytime` monotone hinge; `--no-rem` pass invariance; learned `HaltingHead` (`--halt-head`).
 
 Evaluated on shortcut-free, bare-answer direct tasks (`v2:test` = `pointer` + `machine_v2` + `rg_chain:test`, `n=600` held-out; stock 0.8B natively outputs bare integers on `v2`):
@@ -39,7 +75,7 @@ Key mechanical takeaways:
   the cap, ~1.2-2.3k after training on the shortest correct traces).
 - **Base for the 9B: stock Qwen3.5-9B (decided 12-02).** At the same Q4 the Qwen3.8 distill is 8 points worse on AIME
   (52.5 vs 60.8%) and 12 on LiveCodeBench (40.6 vs 52.6%), with 31 LCB doomloops (none right) vs 11. Qwen/Qwen3.5-9B
-  BF16 downloading to perseus; the distill deleted (its eval answers kept).
+  BF16 downloading to 1920X + R9700; the distill deleted (its eval answers kept).
 - **On AIME the cap decides the score:** nearly every answer that finishes inside 32k tokens is right. So shorter
   thinking would be accuracy directly, if the loop can shorten it.
 - **Past 5 passes looks worthless on the only curve we have** (Vnswz's adapter): each pass gains half the previous one;
@@ -183,7 +219,7 @@ Architectural fix for the hybrid-GDN `B=1` `SkipGate` dilemma: instead of keepin
 
 ## 9B baselines (no loop)
 One R9700 each, llama-server -np 8, temp 0.6 / top-p 0.95 / top-k 20, 32k-token cap. AIME 2025: 30 problems x 4
-samples. LiveCodeBench v6: 175 problems x 1. Answers with full thinking: perseus `/mnt/md0/evals/runs/<run>/`.
+samples. LiveCodeBench v6: 175 problems x 1. Answers with full thinking: 1920X + R9700 `/mnt/md0/evals/runs/<run>/`.
 
 | run | AIME | median tokens / cut at cap | LCB | LCB easy / medium / hard | median tokens / cut at cap |
 |---|---|---|---|---|---|

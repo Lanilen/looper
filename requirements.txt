@@ -1,0 +1,15 @@
+# Core training, self-distillation, settling-depth audit, and RLVR
+# Install PyTorch (CUDA or ROCm) matching your GPU first; see docs/DATA_AND_REQUIREMENTS.md.
+torch>=2.4
+transformers>=4.49
+safetensors>=0.4
+tokenizers>=0.20
+pyarrow>=15.0
+numpy>=1.26
+
+# Symbolic math grading (MATH-500 / Dr.GRPO verifiable rewards)
+sympy>=1.12
+
+# Optional accelerated kernels for Qwen3.5 GDN layers (NVIDIA CUDA / ROCm Triton):
+# flash-linear-attention
+# causal-conv1d

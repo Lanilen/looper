@@ -1,4 +1,4 @@
-# Looper code: port design (scoped 12-01 on Kallista)
+# Looper code: port design (scoped 12-01 on 14600KF + RTX 4070 Ti)
 
 Reference: github.com/jasontitus/loopedqwen (MIT): looped_qwen38.py (MLX model), train_loop.py (MLX trainer),
 vllm_looped_qwen38/ (PyTorch inference), data/latent_tasks.py + data/coding_tasks.py (synthetic data). Read through
@@ -51,7 +51,7 @@ Notation: d hidden, T passes, S = T_max - 1 pass slots, ranks r_e = r_m = 128, r
   answers), five verified synthetic bug-fix families, ~45 hand-written retention prompts, 300 GSM8K CoT items, and
   their curated SFT set (9,040 items of Qwen3.8-27B traces: SWE-smith, OpenCodeReasoning, KodCode... on HF
   sliderforthewin/loopedqwen-v3-staging). For our 9B the traces should be the distill's own (self-distilled, as their v2),
-  made with llama.cpp on perseus from coding/math prompts disjoint from the eval sets.
+  made with llama.cpp on 1920X + R9700 from coding/math prompts disjoint from the eval sets.
 
 ## 3. Our changes
 - Depth sampled over 2..T_max with T_max a knob (5 first; 7-9 if the curve keeps climbing), weighted toward small T;
@@ -61,7 +61,7 @@ Notation: d hidden, T passes, S = T_max - 1 pass slots, ranks r_e = r_m = 128, r
 - Skipped passes' caches: attention slots copy the exit pass's K/V; DeltaNet slots skip the token (trained in).
 
 ## 4. The trainer port (PyTorch)
-- Base: HF transformers >= 5 (Qwen3_5 classes; perseus's pen venv has 5.22.2, no Kallista env has qwen3_5 yet).
+- Base: HF transformers >= 5 (Qwen3_5 classes; 1920X + R9700's pen venv has 5.22.2, no 14600KF + RTX 4070 Ti env has qwen3_5 yet).
   DeltaNet with gradients: flash-linear-attention's chunk_gated_delta_rule (Triton, forward + backward). On CUDA (the
   Ti) it should just work; on ROCm (the R9700) Triton for gfx1201 must be checked first, else transformers' torch
   chunked fallback with checkpointing (slower, more memory).
@@ -85,9 +85,9 @@ Notation: d hidden, T passes, S = T_max - 1 pass slots, ranks r_e = r_m = 128, r
 - Parity: torch reference logits vs llama.cpp at T = 1..T_max on a few prompts (KL ~1e-3 at Q8_0).
 - Early exit later: graph split at pass boundaries, a host decision a pass, slot fill for skipped passes.
 
-## 6. Dev on Kallista (the Ti), training on perseus
+## 6. Dev on 14600KF + RTX 4070 Ti (the Ti), training on 1920X + R9700
 - Qwen3.5-0.8B (24 layers, d 1024, same layer pattern + MTP, Apache-2.0, 1.63 GiB BF16) for the trainer port and a
   first tiny training run (core 8-15): fast iterations on the Ti, and an early look at the depth curve's shape.
 - The 9B itself for llama.cpp work on the Ti: the distill's Q4_K_M (5.8 GB) fits the card for inference.
 - Qwen3.5-4B (32 layers like the 9B, same heads; 8.68 GiB) only if a same-layout check is needed short of the 9B.
-- Real training: perseus, one R9700 per run (loop9b broker task).
+- Real training: 1920X + R9700, one R9700 per run (loop9b broker task).
