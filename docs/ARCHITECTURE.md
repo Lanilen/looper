@@ -1,5 +1,7 @@
 # Looper Architecture
 
+![Looper Two-Tier Adaptive Recurrent Depth & Single Committed GDN State](assets/architecture_flow.png)
+
 This document details every architectural component of `looper` ([looper/model.py](../looper/model.py), [looper/backbones.py](../looper/backbones.py), [looper/generate.py](../looper/generate.py)) and its high-speed `llama.cpp` Vulkan runtime.
 
 ---
@@ -101,6 +103,8 @@ Verified numerically identical to monolithic backward (`max_diff = 7.45e-9`), ke
 ---
 
 ## 5. `llama.cpp` GGUF v3 Sidecar & Runtime Optimization (`22.8 → 52.5 tok/s`)
+
+![9B Full-Kit Throughput Ladder & Length Outcome](assets/length_bucket_and_throughput.png)
 
 The trained PyTorch loop adapter exports cleanly to a standalone GGUF v3 sidecar (`68 MiB` on disk, **`34 MiB` FP16 in VRAM** on 9B) loaded on top of any quantized base GGUF (`Qwen3.5-9B-UD-Q4_K_XL.gguf`, `5.6 GiB`).
 

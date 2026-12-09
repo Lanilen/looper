@@ -24,6 +24,8 @@ and fits four right-censored discrete survival models by exact MLE + AIC/BIC (pu
 
 ### Measured Results on `130,564` Held-Out `Qwen3.5-9B` Trace Tokens (`settle_audit.json`, $\varepsilon = 0.05$)
 
+![Discretized Gamma Settling Law & Adaptive Compute](assets/gamma_settling_law.png)
+
 | Stratum | Tokens | Oracle PMF `[T=1, T=2, T=3, T>=4]` | Mean $T^*$ | Discretized Gamma $(k, \theta)$ | Gamma BIC | Geometric BIC | $\Delta$ BIC (Gamma vs. Geom) |
 |---|---:|---|---:|---|---:|---:|---:|
 | **All tokens** | 130,564 | `[76.8%, 21.2%, 1.2%, 0.9%]` | `1.261` | $k=1.80,\;\theta=0.39$ | **165,222** | 167,408 | **−2,186** |

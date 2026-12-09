@@ -8,6 +8,8 @@ See [README.md](../README.md) for overview, [ARCHITECTURE.md](ARCHITECTURE.md), 
 
 ## Qwen3.5-9B Full-Kit v2 vs. HF Baseline (`Q4_K_XL`, `1920X + R9700`, `llama-loop-9b-v2`, 2026-12-08)
 
+![Final-400 Budget Curves & Token Reduction](assets/final400_budget_curves.png)
+
 Controlled 400-problem reserved benchmark (`MATH-500 [0:100]`, `GSM8K [0:100]`, `BBH tracking_shuffled_objects [64:164]`, `MBPP+ [104:204]`, `-c 34816`, `f16` KV, `max_new = 32,768`, exact `bicameral` grader) on `Qwen3.5-9B-UD-Q4_K_XL.gguf` (`5.6 GiB`) + `qwen35-9b-loop-drgrpo-v2.gguf` (`34 MiB` FP16 VRAM) + `qwen35-9b-pantheon-v2.gguf` (`35 MiB` CPU L3):
 
 | Suite (`n=100`) | Arm | Acc (`32K`) | Fin OK | Cuts | Delphi OK | Tok Mean / Med | tok/s | Wall |
@@ -24,6 +26,8 @@ Controlled 400-problem reserved benchmark (`MATH-500 [0:100]`, `GSM8K [0:100]`, 
 | | **Full-Kit v2 (`t=0, pp=0`)** | **92.25% (+1.0 pp)** (`369/400`) | **369 / 387 (95.3%)** | **13** | **221 / 235 (94.0%)** | **3,194 (−45.0%)** | ~52.0 | **409.9m (−15.1%)** |
 
 ### Cumulative Budget Cutoffs & Marginal Length-Bucket Breakdown (`n=400`)
+
+![Outcome by Output Length & Throughput Ladder](assets/length_bucket_and_throughput.png)
 
 | Budget Cutoff | Baseline Acc | Full-Kit v2 Acc | Delta | Finished Bucket | Baseline (`ok/n`) | Full-Kit v2 (`ok/n`) |
 |---|---:|---:|---:|---|---:|---:|

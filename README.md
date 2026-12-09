@@ -10,39 +10,7 @@ Built and verified on hybrid Gated DeltaNet + Full-Attention models (`Qwen3.5-9B
 
 ## Architecture at a Glance
 
-```
-                         frozen prelude [0 .. core_start)
-                                       │
-                                    anchor
-                                       ▼
-                        ┌─── Pass 0: stock core [core_start .. core_end) ───┐
-                        │                    │                               │
-                        │                   m_0                              │
-                        │                    ▼                               │
-                        │       ┌── SkipGateHead(m_0, anchor) ──┐            │
-                        │       │  p_skip >= skip_thr?          │            │
-                        │       │   YES (T=1 fast path)         │ NO         │
-                        │       │   commit S_t^(0), skip core   ▼            │
-                        │       │              WorkspaceEntry(m_{p-1}, anchor)
-                        │       │                       │                    │
-                        │       │              Pass p = 1..T-1:              │
-                        │       │              restore S_{t-1} (shared GDN)  │
-                        │       │              Mixer + Pass-Invariant LoRA   │
-                        │       │                       │                    │
-                        │       │                      m_p                   │
-                        │       │                       ▼                    │
-                        │       │         HaltingHead(m_p, m_{p-1}, p)       │
-                        │       │         p_halt >= halt_thr OR p == T-1?    │
-                        │       │                       │ YES                │
-                        │       │         commit S_t^(p*) once               │
-                        │       │         <think>-gated LoopCD(m_p, m_{p-1}) │
-                        │       └──────────┬────────────┘                    │
-                        └──────────────────┼─────────────────────────────────┘
-                                           ▼
-                       frozen coda [core_end .. n_layers) + coda_lora
-                                           │
-                                        logits
-```
+![Looper Two-Tier Adaptive Recurrent Depth & Single Committed GDN State](docs/assets/architecture_flow.png)
 
 - **Zero base-weight drift:** Base weights stay 100% frozen (and run natively at `Q4_K_XL` in `llama.cpp` with a 34 MiB FP16 loop sidecar + 35 MiB CPU Pantheon sidecar = **5.7 GiB total** for 9B).
 - **Zero-init identity:** Every gate and `lora_b` starts at zero, so an untrained adapter reproduces the exact stock model at any `T`.
@@ -51,6 +19,8 @@ Built and verified on hybrid Gated DeltaNet + Full-Attention models (`Qwen3.5-9B
 ---
 
 ## Headline Results (`Qwen3.5-9B-UD-Q4_K_XL`, `1920X + R9700`, `llama.cpp` Vulkan, `f16` KV)
+
+![Final-400 Budget Curves & Token Reduction](docs/assets/final400_budget_curves.png)
 
 Controlled 400-problem reserved benchmark (`MATH-500 [0:100]`, `GSM8K [0:100]`, `BBH tracking_shuffled_objects [64:164]`, `MBPP+ [104:204]`, `32,768` token cap, exact `bicameral` grader) comparing stock `Qwen3.5-9B-UD-Q4_K_XL` at official Hugging Face recommended thinking settings against **Full-Kit v2** (`Loop Dr.GRPO v2 + SkipGate + Pantheon v2 + Delphi`, greedy `temp=0, pp=0`):
 
