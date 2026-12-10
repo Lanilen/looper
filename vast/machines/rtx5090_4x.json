@@ -19,7 +19,7 @@
     "max_dph": 3.00
   },
   "upload_paths": [
-    "/mnt/md0/evals/runs/q35_9b_official_bf16/vast_bundle",
+    "/mnt/md0/evals/runs/q35_9b_official_bf16/vast_bundle_slim",
     "/mnt/md0/looper-runs/qwen35-9b/rlvr_drgrpo_sgdn_v2_skip/qwen35-9b-loop-drgrpo-v2.gguf",
     "/mnt/md0/looper-runs/qwen35-9b/pantheon_v2_1/bundle/qwen35-9b-pantheon-v2_1-gates-p45.gguf"
   ],

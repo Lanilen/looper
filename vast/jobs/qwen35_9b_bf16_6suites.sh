@@ -16,7 +16,7 @@ set -euo pipefail
 
 IN_DIR="${IN_DIR:-/workspace/in}"
 RESULTS_DIR="${RESULTS_DIR:-/workspace/results}"
-BUNDLE_DIR="$IN_DIR/vast_bundle"
+BUNDLE_DIR="$IN_DIR/vast_bundle_slim"
 WORK_DIR="/workspace/work"
 mkdir -p "$WORK_DIR" "$RESULTS_DIR"
 
@@ -45,10 +45,17 @@ fi
 SRC_DIR="$WORK_DIR/llama-loop-9b-v2"
 BUILD_DIR="$SRC_DIR/build-cuda"
 if [ ! -x "$BUILD_DIR/bin/llama-pantheon-eval" ]; then
-  log "Cloning llama-loop-9b-v2 from uploaded git bundle..."
   rm -rf "$SRC_DIR"
-  git clone "$BUNDLE_DIR/llama-loop-9b-v2.bundle" "$SRC_DIR"
-  git -C "$SRC_DIR" rev-parse --short HEAD
+  if [ -f "$BUNDLE_DIR/llama-loop-9b-v2-src.tar.gz" ]; then
+    log "Unpacking llama-loop-9b-v2-src.tar.gz..."
+    mkdir -p "$SRC_DIR"
+    tar -xzf "$BUNDLE_DIR/llama-loop-9b-v2-src.tar.gz" -C "$SRC_DIR"
+    [ -f "$BUNDLE_DIR/llama-loop-9b-v2.commit" ] && log "Commit: $(cat "$BUNDLE_DIR/llama-loop-9b-v2.commit")"
+  else
+    log "Cloning llama-loop-9b-v2 from uploaded git bundle..."
+    git clone "$BUNDLE_DIR/llama-loop-9b-v2.bundle" "$SRC_DIR"
+    git -C "$SRC_DIR" rev-parse --short HEAD
+  fi
 
   log "Building llama-pantheon-eval + test-pantheon (CUDA arch=${CUDA_ARCH}, -march=native)..."
   cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
