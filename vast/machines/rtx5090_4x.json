@@ -1,0 +1,27 @@
+{
+  "label": "qwen35-9b-bf16-6suites",
+  "image": "nvidia/cuda:12.8.1-devel-ubuntu24.04",
+  "disk_gb": 120,
+  "remote_in_dir": "/workspace/in",
+  "remote_results_dir": "/workspace/results",
+  "search": {
+    "type": "on-demand",
+    "verified": true,
+    "gpu_name": "RTX 5090",
+    "num_gpus": 4,
+    "min_cuda": 12.8,
+    "min_disk_gb": 120,
+    "min_inet_down_mbps": 200,
+    "min_inet_up_mbps": 150,
+    "min_reliability": 0.97,
+    "min_cpu_cores": 24,
+    "min_cpu_ram_gb": 64,
+    "max_dph": 3.00
+  },
+  "upload_paths": [
+    "/mnt/md0/evals/runs/q35_9b_official_bf16/vast_bundle",
+    "/mnt/md0/looper-runs/qwen35-9b/rlvr_drgrpo_sgdn_v2_skip/qwen35-9b-loop-drgrpo-v2.gguf",
+    "/mnt/md0/looper-runs/qwen35-9b/pantheon_v2_1/bundle/qwen35-9b-pantheon-v2_1-gates-p45.gguf"
+  ],
+  "notes": "4x RTX 5090 on-demand verified node (sm_120 / CUDA 12.8+). Override offer_id via Windmill input (e.g. 63283181) to pin a specific machine."
+}
