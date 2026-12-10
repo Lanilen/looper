@@ -183,6 +183,26 @@ def rsync_cmd(ssh_key: str, ssh_port: int) -> str:
     return f"ssh {opts}"
 
 
+def _ssh_candidates(inst: dict[str, Any]) -> list[tuple[str, int, str]]:
+    """Return ordered (host, port, kind) SSH endpoints: direct mapped port 22 first, then Vast proxy."""
+    out: list[tuple[str, int, str]] = []
+    pub_ip = str(inst.get("public_ipaddr") or "").strip()
+    ports = inst.get("ports") or {}
+    if pub_ip and isinstance(ports, dict):
+        p22 = ports.get("22/tcp") or []
+        if isinstance(p22, list):
+            for entry in p22:
+                hp = int((entry or {}).get("HostPort") or 0)
+                if hp > 0:
+                    out.append((pub_ip, hp, "direct"))
+                    break
+    ssh_host = str(inst.get("ssh_host") or "").strip()
+    ssh_port = int(inst.get("ssh_port") or 0)
+    if ssh_host and ssh_port > 0:
+        out.append((ssh_host, ssh_port, "proxy"))
+    return out
+
+
 def wait_for_running_and_ssh(
     client: VastClient,
     instance_id: int,
@@ -193,40 +213,45 @@ def wait_for_running_and_ssh(
     t0 = time.time()
     t_running: float | None = None
     last_status = None
-    ssh_host = ""
-    ssh_port = 0
+    last_cands = ""
     inst: dict[str, Any] = {}
 
     while time.time() - t0 < pull_timeout_s:
         inst = client.get_instance(instance_id)
         status = inst.get("actual_status") or inst.get("cur_state") or "unknown"
-        ssh_host = str(inst.get("ssh_host") or "")
-        ssh_port = int(inst.get("ssh_port") or 0)
-        if status != last_status:
-            log(f"instance {instance_id}: status={status} ssh={ssh_host}:{ssh_port}")
+        cands = _ssh_candidates(inst)
+        cands_str = ", ".join(f"{k}:{h}:{p}" for h, p, k in cands)
+        if status != last_status or cands_str != last_cands:
+            log(f"instance {instance_id}: status={status} endpoints=[{cands_str}]")
             last_status = status
+            last_cands = cands_str
             if status == "running":
-                t_running = time.time()
+                if t_running is None:
+                    t_running = time.time()
             else:
                 t_running = None
-        if status == "running" and ssh_host and ssh_port > 0:
-            probe = subprocess.run(
-                ["ssh", *ssh_base_args(ssh_key, ssh_port), f"root@{ssh_host}", "echo READY"],
-                capture_output=True, text=True, timeout=25,
-            )
-            if probe.returncode == 0 and "READY" in probe.stdout:
-                log(f"SSH ready on root@{ssh_host}:{ssh_port} ({time.time() - t0:.0f}s)")
-                return ssh_host, ssh_port, inst
+        if status == "running" and cands:
+            for host, port, kind in cands:
+                try:
+                    probe = subprocess.run(
+                        ["ssh", *ssh_base_args(ssh_key, port), f"root@{host}", "echo READY"],
+                        capture_output=True, text=True, timeout=15,
+                    )
+                except subprocess.TimeoutExpired:
+                    continue
+                if probe.returncode == 0 and "READY" in probe.stdout:
+                    log(f"SSH ready ({kind}) on root@{host}:{port} ({time.time() - t0:.0f}s)")
+                    return host, port, inst
             if t_running is not None and (time.time() - t_running) > ssh_timeout_s:
                 raise RuntimeError(
                     f"Instance {instance_id} stayed running without SSH for {ssh_timeout_s}s "
-                    f"(ssh={ssh_host}:{ssh_port})"
+                    f"(endpoints=[{cands_str}])"
                 )
         time.sleep(10)
 
     raise RuntimeError(
         f"Timed out waiting for instance {instance_id} SSH after {pull_timeout_s}s "
-        f"(last status={last_status}, ssh={ssh_host}:{ssh_port})"
+        f"(last status={last_status}, endpoints=[{last_cands}])"
     )
 
 
@@ -386,15 +411,16 @@ def main() -> int:
                 dph_total = float(chosen.get("dph_total", 0.0))
                 log(f"Selected best offer: {fmt_offer(chosen)}")
 
+            # Always expose port 22 directly (direct SSH + proxy fallback, avoids blocked proxy port 22!)
+            env_with_ssh = {"-p 22:22": "1", **env_map}
             payload: dict[str, Any] = {
                 "client_id": "me",
                 "image": image,
                 "disk": disk_gb,
-                "runtype": "ssh",
+                "runtype": "ssh_direc",
                 "label": label,
+                "env": env_with_ssh,
             }
-            if env_map:
-                payload["env"] = env_map
             log(f"Creating instance from offer {chosen_id} (image={image}, disk={disk_gb}GB)...")
             instance_id = client.create_instance(chosen_id, payload)
             created_by_us = True
