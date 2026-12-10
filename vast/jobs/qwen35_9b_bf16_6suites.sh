@@ -26,11 +26,13 @@ log "=== Host hardware summary ==="
 nvidia-smi --query-gpu=index,name,memory.total,compute_cap --format=csv
 N_GPUS=$(nvidia-smi --query-gpu=index --format=csv,noheader | wc -l | tr -d ' ')
 N_CPUS=$(nproc)
+BUILD_JOBS="$N_CPUS"
+if [ "$BUILD_JOBS" -gt 32 ]; then BUILD_JOBS=32; fi
 THREADS_PER_GPU=$(( N_CPUS / N_GPUS ))
-[ "$THREADS_PER_GPU" -lt 2 ] && THREADS_PER_GPU=2
-[ "$THREADS_PER_GPU" -gt 8 ] && THREADS_PER_GPU=8
-CUDA_ARCH=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n1 | tr -d '. ')
-log "Detected N_GPUS=$N_GPUS, N_CPUS=$N_CPUS, THREADS_PER_GPU=$THREADS_PER_GPU, CUDA_ARCH=sm_${CUDA_ARCH}"
+if [ "$THREADS_PER_GPU" -lt 2 ]; then THREADS_PER_GPU=2; fi
+if [ "$THREADS_PER_GPU" -gt 8 ]; then THREADS_PER_GPU=8; fi
+CUDA_ARCH=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | awk 'NR==1{gsub(/[^0-9]/,""); print}')
+log "Detected N_GPUS=$N_GPUS, N_CPUS=$N_CPUS, BUILD_JOBS=$BUILD_JOBS, THREADS_PER_GPU=$THREADS_PER_GPU, CUDA_ARCH=sm_${CUDA_ARCH}"
 
 # 1. Minimal build dependencies (ephemeral container only)
 if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1 || ! command -v rsync >/dev/null 2>&1; then
@@ -50,14 +52,16 @@ if [ ! -x "$BUILD_DIR/bin/llama-pantheon-eval" ]; then
     log "Unpacking llama-loop-9b-v2-src.tar.gz..."
     mkdir -p "$SRC_DIR"
     tar -xzf "$BUNDLE_DIR/llama-loop-9b-v2-src.tar.gz" -C "$SRC_DIR"
-    [ -f "$BUNDLE_DIR/llama-loop-9b-v2.commit" ] && log "Commit: $(cat "$BUNDLE_DIR/llama-loop-9b-v2.commit")"
+    if [ -f "$BUNDLE_DIR/llama-loop-9b-v2.commit" ]; then
+      log "Commit: $(cat "$BUNDLE_DIR/llama-loop-9b-v2.commit")"
+    fi
   else
     log "Cloning llama-loop-9b-v2 from uploaded git bundle..."
     git clone "$BUNDLE_DIR/llama-loop-9b-v2.bundle" "$SRC_DIR"
     git -C "$SRC_DIR" rev-parse --short HEAD
   fi
 
-  log "Building llama-pantheon-eval + test-pantheon (CUDA arch=${CUDA_ARCH}, -march=native)..."
+  log "Building llama-pantheon-eval + test-pantheon (CUDA arch=${CUDA_ARCH}, -march=native, -j ${BUILD_JOBS})..."
   cmake -S "$SRC_DIR" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DGGML_CUDA=ON \
@@ -66,7 +70,7 @@ if [ ! -x "$BUILD_DIR/bin/llama-pantheon-eval" ]; then
     -DLLAMA_BUILD_TESTS=ON \
     -DLLAMA_BUILD_EXAMPLES=OFF \
     -DLLAMA_BUILD_SERVER=OFF
-  cmake --build "$BUILD_DIR" --target llama-pantheon-eval test-pantheon -j "$N_CPUS"
+  cmake --build "$BUILD_DIR" --target llama-pantheon-eval test-pantheon -j "$BUILD_JOBS"
 fi
 
 BIN="$BUILD_DIR/bin"
@@ -80,7 +84,7 @@ MODEL_GGUF="$WORK_DIR/Qwen3.5-9B-BF16.gguf"
 MODEL_URL="https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-BF16.gguf"
 if [ ! -f "$MODEL_GGUF" ] || [ "$(stat -c%s "$MODEL_GGUF")" -lt 17000000000 ]; then
   log "Downloading Qwen3.5-9B-BF16.gguf from Hugging Face..."
-  curl -C - -fL --retry 5 --retry-delay 5 -o "$MODEL_GGUF" "$MODEL_URL"
+  curl -sS -C - -fL --retry 5 --retry-delay 5 -o "$MODEL_GGUF" "$MODEL_URL"
 fi
 log "Model ready: $(ls -lh "$MODEL_GGUF")"
 
