@@ -455,42 +455,77 @@ def main() -> int:
         sync_thread = threading.Thread(target=_sync_loop, daemon=True)
         sync_thread.start()
 
-        # Execute remote job script with hard max-hours ceiling
+        # Execute remote job script inside a remote supervisor (immune to transient SSH drops!)
         max_s = max(60.0, args.max_hours * 3600.0)
-        log(f"Launching /workspace/job.sh (max_hours={args.max_hours:.1f}h)...")
-        remote_cmd = (
-            f"chmod +x /workspace/job.sh && "
-            f"IN_DIR={shlex.quote(remote_in)} RESULTS_DIR={shlex.quote(remote_res)} "
-            f"bash /workspace/job.sh"
+        log(f"Launching /workspace/job.sh under SSH-drop-resilient remote supervisor (max_hours={args.max_hours:.1f}h)...")
+        launch_cmd = (
+            "chmod +x /workspace/job.sh && rm -f /workspace/job.exit /workspace/job.exit.tmp && "
+            f"nohup bash -c 'IN_DIR={shlex.quote(remote_in)} RESULTS_DIR={shlex.quote(remote_res)} "
+            "bash /workspace/job.sh; ec=$?; echo $ec > /workspace/job.exit.tmp; mv /workspace/job.exit.tmp /workspace/job.exit' "
+            ">/workspace/job.log 2>&1 </dev/null & echo $! > /workspace/job.pid && cat /workspace/job.pid"
         )
-        remote_proc = subprocess.Popen(
-            ["ssh", *ssh_base_args(ssh_key, ssh_port), f"root@{ssh_host}", remote_cmd],
-            stdout=sys.stdout, stderr=sys.stderr, text=True,
+        r_launch = subprocess.run(
+            ["ssh", *ssh_base_args(ssh_key, ssh_port), f"root@{ssh_host}", launch_cmd],
+            capture_output=True, text=True, check=True, timeout=60,
         )
+        log(f"Remote supervisor started (pid={r_launch.stdout.strip()})")
 
+        log_offset = 0
+        consec_ssh_err = 0
         while True:
-            ret = remote_proc.poll()
-            if ret is not None:
-                rc = ret
-                break
             if stop_event.is_set():
-                remote_proc.terminate()
-                try:
-                    remote_proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    remote_proc.kill()
                 rc = 130
                 break
             if (time.time() - t_start) > max_s:
-                log(f"HARD CAP REACHED ({args.max_hours:.1f}h) — terminating remote job!")
-                remote_proc.terminate()
-                try:
-                    remote_proc.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    remote_proc.kill()
+                log(f"HARD CAP REACHED ({args.max_hours:.1f}h) — stopping!")
                 rc = 124
                 break
-            time.sleep(5)
+
+            # Poll remote log chunk + exit status over a fresh short-lived SSH call (auto-recovers on any proxy reset!)
+            poll_cmd = (
+                f"tail -c +{log_offset + 1} /workspace/job.log 2>/dev/null || true; "
+                "printf '\\n__VAST_STATE__ '; "
+                "if [ -f /workspace/job.exit ]; then echo EXIT:$(cat /workspace/job.exit); "
+                "elif [ -f /workspace/job.pid ] && kill -0 $(cat /workspace/job.pid) 2>/dev/null; then echo RUNNING; "
+                "else echo GONE; fi"
+            )
+            try:
+                pr = subprocess.run(
+                    ["ssh", *ssh_base_args(ssh_key, ssh_port), f"root@{ssh_host}", poll_cmd],
+                    capture_output=True, text=True, timeout=45,
+                )
+            except subprocess.TimeoutExpired:
+                pr = None
+
+            if pr is None or pr.returncode != 0:
+                consec_ssh_err += 1
+                log(f"WARN: transient SSH poll error ({consec_ssh_err}/30); retrying in 15s without tearing down instance...")
+                if consec_ssh_err >= 30:
+                    raise RuntimeError("Lost SSH connectivity for 30 consecutive polls (~7.5m)")
+                time.sleep(15)
+                continue
+
+            consec_ssh_err = 0
+            marker = "\n__VAST_STATE__ "
+            if marker in pr.stdout:
+                chunk, state = pr.stdout.rsplit(marker, 1)
+                state = state.strip()
+            else:
+                chunk, state = pr.stdout, "RUNNING"
+
+            if chunk:
+                sys.stdout.write(chunk)
+                sys.stdout.flush()
+                log_offset += len(chunk.encode("utf-8"))
+
+            if state.startswith("EXIT:"):
+                rc = int(state.split(":", 1)[1].strip() or "1")
+                break
+            if state == "GONE":
+                log("WARN: remote supervisor process exited without writing /workspace/job.exit")
+                rc = 1
+                break
+            time.sleep(15)
 
         stop_event.set()
         sync_thread.join(timeout=30)
