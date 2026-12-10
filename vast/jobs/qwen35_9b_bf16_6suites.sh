@@ -90,6 +90,43 @@ PDIR="$BUNDLE_DIR/prompts"
 SHARDS_DIR="$WORK_DIR/shards"
 mkdir -p "$SHARDS_DIR"
 
+# 3b. 15-second CUDA-vs-Vulkan BF16 parity gate before burning any GPU hours
+PARITY_IN="$BUNDLE_DIR/parity_2prompts.jsonl"
+PARITY_OUT="$RESULTS_DIR/cuda_parity_check.jsonl"
+if [ -f "$PARITY_IN" ] && [ ! -s "$PARITY_OUT" ]; then
+  log "Running 2-prompt CUDA-vs-Vulkan BF16 parity gate on GPU 0..."
+  CUDA_VISIBLE_DEVICES=0 "$BIN/llama-pantheon-eval" \
+    -m "$MODEL_GGUF" -ngl 99 -c 20480 -fa on -ctk f16 -ctv f16 \
+    -b 512 -ub 512 -t "$THREADS_PER_GPU" \
+    --loop-adapter "$LOOP_GGUF" --loop-passes 4 --loop-halt-thr 0.98 --loop-omega 0.15 \
+    --loop-skip-thr-think 0.995 --loop-skip-thr-answer 0.85 \
+    --pantheon "$PANT_GGUF" --pantheon-effort medium --temp 0 \
+    --pantheon-pre-thr 0.45 --pantheon-onset-thr 0.50 \
+    --rw-temp-mode step --rw-temp-val 0.4 --rw-temp-step-offset 1 \
+    --rw-temp-cooloff-mult 1.5 --rw-temp-cool-after-think \
+    --code-splice-only --code-strict-guard --code-max-rewinds 4 --code-rewind-alpha 1.0 \
+    --prompts "$PARITY_IN" --out "$PARITY_OUT"
+
+  python3 - "$PARITY_IN" "$PARITY_OUT" <<'PY'
+import json, pathlib, sys
+ins = {json.loads(l)["id"]: json.loads(l) for l in pathlib.Path(sys.argv[1]).read_text().splitlines() if l.strip()}
+outs = {json.loads(l)["id"]: json.loads(l) for l in pathlib.Path(sys.argv[2]).read_text().splitlines() if l.strip()}
+assert len(outs) == len(ins), f"Expected {len(ins)} parity outputs, got {len(outs)}"
+for cid, exp in ins.items():
+    r = outs[cid]
+    tail = r.get("text", "").split("</think>")[-1] if "</think>" in r.get("text", "") else ""
+    print(f"[parity] {cid}: closed={r.get('closed_think')} dom={r.get('top_domain')} "
+          f"tok={r.get('n_tokens')} (vk={exp['parity_vk_tokens']}) "
+          f"avg_p={r.get('avg_passes',0):.2f} speed={r.get('tok_per_s',0):.1f} tok/s", flush=True)
+    assert r.get("closed_think"), f"Parity FAIL: {cid} did not close </think>"
+    assert r.get("top_domain") == exp["parity_expect_domain"], f"Parity FAIL: {cid} domain={r.get('top_domain')} != {exp['parity_expect_domain']}"
+    assert exp["parity_expect_substr"] in tail, f"Parity FAIL: {cid} missing {exp['parity_expect_substr']!r} in answer"
+    assert 1.05 <= r.get("avg_passes", 0) <= 3.95, f"Parity FAIL: {cid} avg_passes={r.get('avg_passes')} out of range"
+    assert r.get("tok_per_s", 0) >= 25.0, f"Parity FAIL: {cid} speed={r.get('tok_per_s')} too slow (CUDA active?)"
+print("[parity] CUDA-vs-Vulkan BF16 parity gate: ALL PASSED!", flush=True)
+PY
+fi
+
 # 4. Shard each present suite round-robin across all N_GPUS for optimal load balance
 SUITES=(
   "humaneval_plus_16k:20480"
