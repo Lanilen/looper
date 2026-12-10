@@ -182,7 +182,7 @@ def wait_for_running_and_ssh(
     client: VastClient,
     instance_id: int,
     ssh_key: str,
-    timeout_s: int = 900,
+    timeout_s: int = 420,
 ) -> tuple[str, int, dict[str, Any]]:
     t0 = time.time()
     last_status = None
@@ -329,19 +329,21 @@ def main() -> int:
     created_by_us = False
     ssh_host = ""
     ssh_port = 0
+    ssh_ready = False
     dph_total = 0.0
     t_start = time.time()
     stop_event = threading.Event()
     remote_proc: subprocess.Popen[str] | None = None
 
     def _handle_sig(signum: int, _frame: Any) -> None:
-        log(f"Received signal {signum}; initiating graceful pull + destroy...")
+        log(f"Received signal {signum}; interrupting immediately for pull + destroy...")
         stop_event.set()
         if remote_proc and remote_proc.poll() is None:
             try:
                 remote_proc.terminate()
             except Exception:
                 pass
+        raise SystemExit(128 + signum)
 
     signal.signal(signal.SIGTERM, _handle_sig)
     signal.signal(signal.SIGINT, _handle_sig)
@@ -384,6 +386,7 @@ def main() -> int:
 
         meta["instance_id"] = instance_id
         ssh_host, ssh_port, inst = wait_for_running_and_ssh(client, instance_id, ssh_key)
+        ssh_ready = True
         dph_total = float(inst.get("dph_total", dph_total) or dph_total)
         meta.update({
             "ssh_host": ssh_host,
@@ -478,9 +481,12 @@ def main() -> int:
         log(f"Remote job exited with rc={rc}")
     finally:
         stop_event.set()
-        if ssh_host and ssh_port > 0:
+        if ssh_ready and ssh_host and ssh_port > 0:
             log(f"Final rsync pull -> {args.pull_dir} ...")
-            pull_results(ssh_key, ssh_host, ssh_port, remote_res, args.pull_dir)
+            try:
+                pull_results(ssh_key, ssh_host, ssh_port, remote_res, args.pull_dir)
+            except Exception as exc:
+                log(f"WARN: final rsync pull failed: {exc}")
 
         if instance_id is not None and args.destroy_on_exit:
             log(f"Destroying Vast instance {instance_id} (created_by_us={created_by_us})...")
