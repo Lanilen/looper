@@ -174,7 +174,7 @@ def ssh_base_args(ssh_key: str, ssh_port: int) -> list[str]:
         "-o", "UserKnownHostsFile=/dev/null",
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=6",
-        "-o", "ConnectTimeout=15",
+        "-o", "ConnectTimeout=30",
     ]
 
 
@@ -235,7 +235,7 @@ def wait_for_running_and_ssh(
                 try:
                     probe = subprocess.run(
                         ["ssh", *ssh_base_args(ssh_key, port), f"root@{host}", "echo READY"],
-                        capture_output=True, text=True, timeout=15,
+                        capture_output=True, text=True, timeout=45,
                     )
                 except subprocess.TimeoutExpired:
                     continue
@@ -518,7 +518,7 @@ def main() -> int:
             try:
                 pr = subprocess.run(
                     ["ssh", *ssh_base_args(ssh_key, ssh_port), f"root@{ssh_host}", poll_cmd],
-                    capture_output=True, text=True, timeout=45,
+                    capture_output=True, text=True, timeout=75,
                 )
             except subprocess.TimeoutExpired:
                 pr = None
