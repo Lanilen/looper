@@ -15,6 +15,7 @@ Lifecycle:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import pathlib
@@ -172,6 +173,7 @@ def ssh_base_args(ssh_key: str, ssh_port: int) -> list[str]:
         "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null",
+        "-o", "Compression=no",
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=6",
         "-o", "ConnectTimeout=30",
@@ -445,23 +447,29 @@ def main() -> int:
             check=True,
         )
 
-        # Upload job script
-        log(f"Uploading job script {job_path} -> /workspace/job.sh")
-        subprocess.run(
-            ["rsync", "-az", "-e", rsync_cmd(ssh_key, ssh_port),
-             str(job_path), f"root@{ssh_host}:/workspace/job.sh"],
-            check=True,
-        )
-
-        # Upload any staged inputs
-        for u in upload_list:
-            up = pathlib.Path(os.path.expanduser(u))
-            log(f"Uploading {up} -> {remote_in}/")
+        # Upload job script + staged inputs in parallel (multi-TCP overcomes trans-Pacific RTT!)
+        def _upload_one(src_path: pathlib.Path, dst_spec: str) -> None:
+            log(f"Uploading {src_path} -> {dst_spec}")
             subprocess.run(
-                ["rsync", "-az", "--partial", "-e", rsync_cmd(ssh_key, ssh_port),
-                 str(up), f"root@{ssh_host}:{remote_in.rstrip('/')}/"],
+                [
+                    "rsync", "-az", "--partial",
+                    "--skip-compress=gguf/gz/tgz/bz2/xz/zst/safetensors/pt/bin",
+                    "-e", rsync_cmd(ssh_key, ssh_port),
+                    str(src_path), dst_spec,
+                ],
                 check=True,
             )
+            log(f"Uploaded {src_path.name} OK")
+
+        upload_jobs: list[tuple[pathlib.Path, str]] = [(job_path, f"root@{ssh_host}:/workspace/job.sh")]
+        for u in upload_list:
+            up = pathlib.Path(os.path.expanduser(u))
+            upload_jobs.append((up, f"root@{ssh_host}:{remote_in.rstrip('/')}/"))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(upload_jobs))) as pool:
+            futs = [pool.submit(_upload_one, s, d) for s, d in upload_jobs]
+            for fut in futs:
+                fut.result()
 
         # Also push any existing partial results from pull_dir so remote job auto-resumes!
         pdir = pathlib.Path(args.pull_dir)
@@ -481,14 +489,24 @@ def main() -> int:
         sync_thread = threading.Thread(target=_sync_loop, daemon=True)
         sync_thread.start()
 
-        # Execute remote job script inside a remote supervisor (immune to transient SSH drops!)
+        # Execute remote job script inside a detached remote supervisor (immune to transient SSH drops!)
         max_s = max(60.0, args.max_hours * 3600.0)
         log(f"Launching /workspace/job.sh under SSH-drop-resilient remote supervisor (max_hours={args.max_hours:.1f}h)...")
+        sup_script = (
+            "#!/usr/bin/env bash\n"
+            f"export IN_DIR={shlex.quote(remote_in)}\n"
+            f"export RESULTS_DIR={shlex.quote(remote_res)}\n"
+            "bash /workspace/job.sh\n"
+            "ec=$?\n"
+            "echo $ec > /workspace/job.exit.tmp\n"
+            "mv /workspace/job.exit.tmp /workspace/job.exit\n"
+        )
         launch_cmd = (
-            "chmod +x /workspace/job.sh && rm -f /workspace/job.exit /workspace/job.exit.tmp && "
-            f"nohup bash -c 'IN_DIR={shlex.quote(remote_in)} RESULTS_DIR={shlex.quote(remote_res)} "
-            "bash /workspace/job.sh; ec=$?; echo $ec > /workspace/job.exit.tmp; mv /workspace/job.exit.tmp /workspace/job.exit' "
-            ">/workspace/job.log 2>&1 </dev/null & echo $! > /workspace/job.pid && cat /workspace/job.pid"
+            "chmod +x /workspace/job.sh; rm -f /workspace/job.exit /workspace/job.exit.tmp /workspace/job.pid; "
+            f"printf %s {shlex.quote(sup_script)} > /workspace/run_supervisor.sh; "
+            "chmod +x /workspace/run_supervisor.sh; "
+            "nohup setsid bash /workspace/run_supervisor.sh >/workspace/job.log 2>&1 </dev/null & "
+            "pid=$!; echo $pid > /workspace/job.pid; echo $pid"
         )
         r_launch = subprocess.run(
             ["ssh", *ssh_base_args(ssh_key, ssh_port), f"root@{ssh_host}", launch_cmd],
