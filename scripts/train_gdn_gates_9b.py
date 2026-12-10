@@ -100,7 +100,7 @@ def format_math_prompt(question: str) -> str:
 def precompute_shared_gdn_states(lm, tok, cases: list[dict], *, T: int = 4, device: str = "cuda") -> list[dict]:
     be = LooperBackend(
         lm, tok, T=T, halt_thr=0.98, omega=0.15,
-        skip_thr=0.85, skip_thr_think=0.995, device=device,
+        skip_thr=0.995, skip_thr_answer=0.85, device=device,
     )
     prepared = []
     for case in cases:
@@ -115,7 +115,7 @@ def precompute_shared_gdn_states(lm, tok, cases: list[dict], *, T: int = 4, devi
         reentry_tok = prefix_ids[-1]
         t0_pos = len(head_ids)
 
-        sess = be.new_session(T=T, halt_thr=0.98, omega=0.15, skip_thr=0.85, skip_thr_think=0.995)
+        sess = be.new_session(T=T, halt_thr=0.98, omega=0.15, skip_thr=0.995, skip_thr_answer=0.85)
         be.step(sess, torch.tensor([head_ids], dtype=torch.long, device=device), is_prefill=True, in_think=True)
         c0 = sess.state["caches"][0]
         snap_t0 = snapshot_cache(c0, store_device="cpu")
