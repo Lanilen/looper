@@ -187,15 +187,17 @@ def wait_for_running_and_ssh(
     client: VastClient,
     instance_id: int,
     ssh_key: str,
-    timeout_s: int = 420,
+    pull_timeout_s: int = 900,
+    ssh_timeout_s: int = 240,
 ) -> tuple[str, int, dict[str, Any]]:
     t0 = time.time()
+    t_running: float | None = None
     last_status = None
     ssh_host = ""
     ssh_port = 0
     inst: dict[str, Any] = {}
 
-    while time.time() - t0 < timeout_s:
+    while time.time() - t0 < pull_timeout_s:
         inst = client.get_instance(instance_id)
         status = inst.get("actual_status") or inst.get("cur_state") or "unknown"
         ssh_host = str(inst.get("ssh_host") or "")
@@ -203,6 +205,10 @@ def wait_for_running_and_ssh(
         if status != last_status:
             log(f"instance {instance_id}: status={status} ssh={ssh_host}:{ssh_port}")
             last_status = status
+            if status == "running":
+                t_running = time.time()
+            else:
+                t_running = None
         if status == "running" and ssh_host and ssh_port > 0:
             probe = subprocess.run(
                 ["ssh", *ssh_base_args(ssh_key, ssh_port), f"root@{ssh_host}", "echo READY"],
@@ -211,10 +217,15 @@ def wait_for_running_and_ssh(
             if probe.returncode == 0 and "READY" in probe.stdout:
                 log(f"SSH ready on root@{ssh_host}:{ssh_port} ({time.time() - t0:.0f}s)")
                 return ssh_host, ssh_port, inst
+            if t_running is not None and (time.time() - t_running) > ssh_timeout_s:
+                raise RuntimeError(
+                    f"Instance {instance_id} stayed running without SSH for {ssh_timeout_s}s "
+                    f"(ssh={ssh_host}:{ssh_port})"
+                )
         time.sleep(10)
 
     raise RuntimeError(
-        f"Timed out waiting for instance {instance_id} SSH after {timeout_s}s "
+        f"Timed out waiting for instance {instance_id} SSH after {pull_timeout_s}s "
         f"(last status={last_status}, ssh={ssh_host}:{ssh_port})"
     )
 
