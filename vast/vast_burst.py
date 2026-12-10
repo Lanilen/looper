@@ -120,7 +120,12 @@ class VastClient:
             qs = urllib.parse.urlencode({"q": json.dumps(q)})
             res = self._req("GET", f"/bundles/?{qs}")
         offers = res.get("offers", res) if isinstance(res, dict) else res
-        return offers if isinstance(offers, list) else []
+        if not isinstance(offers, list):
+            return []
+        excl_hosts = set(int(x) for x in search.get("exclude_host_ids", []))
+        if excl_hosts:
+            offers = [o for o in offers if int(o.get("host_id") or 0) not in excl_hosts]
+        return offers
 
     def create_instance(self, offer_id: int, payload: dict[str, Any]) -> int:
         res = self._req("PUT", f"/asks/{offer_id}/", payload)
@@ -480,6 +485,9 @@ def main() -> int:
         sync_thread.join(timeout=30)
         log(f"Remote job exited with rc={rc}")
     finally:
+        # Never let a duplicate SIGTERM from process-group teardown interrupt DELETE
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         stop_event.set()
         if ssh_ready and ssh_host and ssh_port > 0:
             log(f"Final rsync pull -> {args.pull_dir} ...")
