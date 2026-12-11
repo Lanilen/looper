@@ -516,12 +516,23 @@ def main() -> int:
 
         log_offset = 0
         consec_ssh_err = 0
+        override_path = pathlib.Path(args.pull_dir) / ".max_hours_override"
+        eff_max_hours = args.max_hours
         while True:
             if stop_event.is_set():
                 rc = 130
                 break
+            if override_path.exists():
+                try:
+                    new_h = float(override_path.read_text().strip())
+                    if new_h > 0 and new_h != eff_max_hours:
+                        log(f"Live deadline updated via {override_path.name}: {eff_max_hours:.1f}h -> {new_h:.1f}h")
+                        eff_max_hours = new_h
+                        max_s = max(60.0, eff_max_hours * 3600.0)
+                except Exception:
+                    pass
             if (time.time() - t_start) > max_s:
-                log(f"HARD CAP REACHED ({args.max_hours:.1f}h) — stopping!")
+                log(f"HARD CAP REACHED ({eff_max_hours:.1f}h) — stopping!")
                 rc = 124
                 break
 
