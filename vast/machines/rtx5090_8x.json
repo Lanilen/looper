@@ -1,0 +1,28 @@
+{
+  "label": "qwen35-9b-bf16-mmlu-pro-8x5090",
+  "image": "vastai/base-image:cuda-12.8.1-cudnn-devel-ubuntu24.04-py312-2026-11-20",
+  "disk_gb": 120,
+  "remote_in_dir": "/workspace/in",
+  "remote_results_dir": "/workspace/results",
+  "search": {
+    "type": "on-demand",
+    "verified": true,
+    "gpu_name": "RTX 5090",
+    "num_gpus": 8,
+    "min_cuda": 12.8,
+    "min_disk_gb": 120,
+    "min_inet_down_mbps": 200,
+    "min_inet_up_mbps": 150,
+    "min_reliability": 0.97,
+    "min_cpu_cores": 32,
+    "min_cpu_ram_gb": 128,
+    "max_dph": 5.60,
+    "exclude_host_ids": [572018]
+  },
+  "upload_paths": [
+    "/srv/fast/vast-staging/qwen35_9b_bf16/vast_bundle_slim",
+    "/srv/fast/vast-staging/qwen35_9b_bf16/qwen35-9b-loop-drgrpo-v2.gguf",
+    "/srv/fast/vast-staging/qwen35_9b_bf16/qwen35-9b-pantheon-v2_1-gates-p45.gguf"
+  ],
+  "notes": "8x RTX 5090 on-demand verified node (sm_120 / CUDA 12.8+) for dedicated high-throughput MMLU-Pro burst."
+}
