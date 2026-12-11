@@ -183,11 +183,107 @@ def patch_gguf_router(in_gguf: Path, out_gguf: Path, replacements: dict[str, np.
     )
 
 
+def fit_surgical_warmstart_router(
+    pan,
+    names: list[str],
+    anchors_by_god: dict[str, torch.Tensor],
+    *,
+    val_frac: float = 0.20,
+    steps: int = 120,
+    lr: float = 1e-3,
+    anchor_l2: float = 10.0,
+    device: str = "cuda",
+) -> dict:
+    """Warm-start router refit anchored to v2.1 weights via L2 regularization."""
+    import torch.nn.functional as F
+
+    torch.manual_seed(0)
+    tr_xs, tr_ys, va_xs, va_ys = [], [], [], []
+    for i, god in enumerate(names):
+        mat = anchors_by_god[god].float()
+        perm = torch.randperm(mat.shape[0])
+        n_va = max(1, int(round(mat.shape[0] * val_frac)))
+        va_idx, tr_idx = perm[:n_va], perm[n_va:]
+        tr_xs.append(mat[tr_idx])
+        tr_ys.append(torch.full((len(tr_idx),), i, dtype=torch.long))
+        va_xs.append(mat[va_idx])
+        va_ys.append(torch.full((len(va_idx),), i, dtype=torch.long))
+
+    X_tr = torch.cat(tr_xs, dim=0).to(device)
+    y_tr = torch.cat(tr_ys, dim=0).to(device)
+    X_va = torch.cat(va_xs, dim=0).to(device)
+    y_va = torch.cat(va_ys, dim=0).to(device)
+    counts = torch.bincount(y_tr, minlength=len(names)).float().clamp_min(1.0)
+    cls_w = (counts.mean() / counts).to(device)
+
+    for p in pan.experts.parameters():
+        p.requires_grad_(False)
+    if pan.shared_expert is not None:
+        for p in pan.shared_expert.parameters():
+            p.requires_grad_(False)
+
+    rn0 = pan.router_norm.detach().float().to(device).clone()
+    rw0 = pan.router.weight.detach().float().to(device).clone()
+    rb0 = pan.router.bias.detach().float().to(device).clone()
+
+    pan.router_norm.requires_grad_(True)
+    for p in pan.router.parameters():
+        p.requires_grad_(True)
+
+    opt = torch.optim.AdamW([pan.router_norm, *pan.router.parameters()], lr=lr, weight_decay=0.0)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps)
+
+    best_acc = -1.0
+    best_rn = rn0.cpu().clone()
+    best_rw = rw0.cpu().clone()
+    best_rb = rb0.cpu().clone()
+    numel = float(rw0.numel())
+
+    for _ in range(steps):
+        opt.zero_grad(set_to_none=True)
+        normed = X_tr * torch.rsqrt(X_tr.pow(2).mean(-1, keepdim=True) + 1e-5) * pan.router_norm
+        loss = F.cross_entropy(pan.router(normed), y_tr, weight=cls_w, label_smoothing=0.05)
+        reg = ((pan.router_norm - rn0).pow(2).sum() + (pan.router.weight - rw0).pow(2).sum() + (pan.router.bias - rb0).pow(2).sum()) / numel
+        (loss + anchor_l2 * reg).backward()
+        opt.step()
+        sched.step()
+        with torch.no_grad():
+            vn = X_va * torch.rsqrt(X_va.pow(2).mean(-1, keepdim=True) + 1e-5) * pan.router_norm
+            acc = float((pan.router(vn).argmax(-1) == y_va).float().mean().item())
+            if acc > best_acc:
+                best_acc = acc
+                best_rn = pan.router_norm.detach().cpu().clone()
+                best_rw = pan.router.weight.detach().cpu().clone()
+                best_rb = pan.router.bias.detach().cpu().clone()
+
+    with torch.no_grad():
+        pan.router_norm.copy_(best_rn.to(device))
+        pan.router.weight.copy_(best_rw.to(device))
+        pan.router.bias.copy_(best_rb.to(device))
+        vn = X_va * torch.rsqrt(X_va.pow(2).mean(-1, keepdim=True) + 1e-5) * pan.router_norm
+        preds = pan.router(vn).argmax(-1)
+        per_dom = {
+            god: round(float((preds[y_va == i] == y_va[y_va == i]).float().mean().item()), 4)
+            for i, god in enumerate(names)
+        }
+    pan.eval()
+    return {
+        "n_train": int(len(y_tr)),
+        "n_val": int(len(y_va)),
+        "val_top1": round(best_acc, 4),
+        "anchor_l2": anchor_l2,
+        "steps": steps,
+        "lr": lr,
+        "per_domain_val_recall": per_dom,
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="/mnt/md0/models/qwen3.5-9b")
     ap.add_argument("--adapter", default="/mnt/md0/looper-runs/qwen35-9b/rlvr_drgrpo_sgdn_v2_skip/adapter-best.safetensors")
     ap.add_argument("--pool", required=True, type=Path)
+    ap.add_argument("--v21-anchors", default="/mnt/md0/looper-runs/qwen35-9b/pantheon_v2_1/router_anchors_aug.pt", type=Path)
     ap.add_argument("--eval-root", default="/mnt/md0/evals/runs/q35_9b_official_bf16", type=Path)
     ap.add_argument("--v21-bundle", default="/mnt/md0/looper-runs/qwen35-9b/pantheon_v2_1/bundle", type=Path)
     ap.add_argument("--v21-gguf", default="/mnt/md0/looper-runs/qwen35-9b/pantheon_v2_1/bundle/qwen35-9b-pantheon-v2_1-gates-p45.gguf", type=Path)
@@ -196,7 +292,7 @@ def main() -> None:
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
 
-    from looper.pantheon9b import _refit_router_on_anchors, load_9b_model
+    from looper.pantheon9b import load_9b_model
     from pantheon import LooperBackend
     from pantheon.model import PantheonMoE
 
@@ -214,12 +310,12 @@ def main() -> None:
         if not pool_anc_pt.exists():
             pool_rows = _load_jsonl(a.pool)
             print(f"=== Extracting {len(pool_rows)} pool anchors from {a.pool} ===", flush=True)
-            anchors_by_god = extract_pool_anchors(backend, pool_rows)
+            anchors_v22_raw = extract_pool_anchors(backend, pool_rows)
             tmp = pool_anc_pt.with_suffix(".pt.tmp")
-            torch.save({"anchors": anchors_by_god}, str(tmp))
+            torch.save({"anchors": anchors_v22_raw}, str(tmp))
             os.replace(tmp, pool_anc_pt)
         else:
-            anchors_by_god = torch.load(str(pool_anc_pt), map_location="cpu", weights_only=False)["anchors"]
+            anchors_v22_raw = torch.load(str(pool_anc_pt), map_location="cpu", weights_only=False)["anchors"]
 
         if not eval_anc_pt.exists():
             print(f"=== Extracting 9-suite official eval anchors from {a.eval_root} ===", flush=True)
@@ -234,8 +330,19 @@ def main() -> None:
         torch.cuda.empty_cache()
     else:
         print("Reusing cached pool & eval anchors.", flush=True)
-        anchors_by_god = torch.load(str(pool_anc_pt), map_location="cpu", weights_only=False)["anchors"]
+        anchors_v22_raw = torch.load(str(pool_anc_pt), map_location="cpu", weights_only=False)["anchors"]
         eval_anchors = torch.load(str(eval_anc_pt), map_location="cpu", weights_only=False)
+
+    # Surgical S2 pool: exact v2.1 9B anchors + append ONLY the 90 pre-2024 TACO-verified competitive coding anchors into artemis!
+    pool_rows = _load_jsonl(a.pool)
+    art22_rows = [r for r in pool_rows if r["god"] == "artemis"]
+    taco_mask = torch.tensor(["taco" in r.get("source", "") for r in art22_rows], dtype=torch.bool)
+    assert int(taco_mask.sum()) == 90, f"Expected 90 TACO rows, got {int(taco_mask.sum())}"
+
+    anchors_v21 = torch.load(str(a.v21_anchors), map_location="cpu", weights_only=False)["anchors"]
+    anchors_by_god = dict(anchors_v21)
+    anchors_by_god["artemis"] = torch.cat([anchors_v21["artemis"], anchors_v22_raw["artemis"][taco_mask]], dim=0)
+    print(f"[SURGICAL_POOL] v2.1 base ({sum(v.shape[0] for v in anchors_v21.values())}) + 90 TACO in artemis -> {sum(v.shape[0] for v in anchors_by_god.values())} anchors", flush=True)
 
     # Clone v2.1 bundle directory (keeping specialists, Delphi, 768 GDNHeadGates 100% frozen)
     if bundle_out.exists():
@@ -249,12 +356,12 @@ def main() -> None:
     router_stats = None
     for tag in ("strict_pre", "onset"):
         pan = PantheonMoE.load_bundle(bundle_out / tag, device=a.device)
-        r_stats = _refit_router_on_anchors(pan, names, anchors_by_god, device=a.device)
+        r_stats = fit_surgical_warmstart_router(pan, names, anchors_by_god, anchor_l2=10.0, lr=1e-3, steps=120, device=a.device)
         if router_stats is None:
             router_stats = r_stats
-            print(f"[ROUTER_REFIT_V22] val_top1={r_stats['val_top1']:.4f} (n_tr={r_stats['n_train']}, n_va={r_stats['n_val']})", flush=True)
+            print(f"[ROUTER_REFIT_V22] val_top1={r_stats['val_top1']:.4f} (n_tr={r_stats['n_train']}, n_va={r_stats['n_val']}, L2=10.0)", flush=True)
             print(f"[ROUTER_PER_DOMAIN] {json.dumps(r_stats['per_domain_val_recall'])}", flush=True)
-        pan.save_bundle(bundle_out / tag, tag=tag, extra_meta={"router_top1": r_stats["val_top1"], "router_version": "v2.2"})
+        pan.save_bundle(bundle_out / tag, tag=tag, extra_meta={"router_top1": r_stats["val_top1"], "router_version": "v2.2_surgical_s2"})
         replacements[f"{tag}.router_norm"] = pan.router_norm.detach().cpu().float().numpy()
         replacements[f"{tag}.router.weight"] = pan.router.weight.detach().cpu().float().numpy()
         replacements[f"{tag}.router.bias"] = pan.router.bias.detach().cpu().float().numpy()
