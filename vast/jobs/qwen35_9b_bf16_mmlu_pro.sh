@@ -74,7 +74,7 @@ MODEL_GGUF="$WORK_DIR/Qwen3.5-9B-BF16.gguf"
 MODEL_URL="https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/main/Qwen3.5-9B-BF16.gguf"
 if [ ! -f "$MODEL_GGUF" ] || [ "$(stat -c%s "$MODEL_GGUF")" -lt 17000000000 ]; then
   log "Downloading Qwen3.5-9B-BF16.gguf from Hugging Face..."
-  curl -sS -C - -fL --retry 5 --retry-delay 5 -o "$MODEL_GGUF" "$MODEL_URL"
+  curl -sS -C - -fL --retry 5 --retry-delay 5 --speed-limit 2000000 --speed-time 90 -o "$MODEL_GGUF" "$MODEL_URL"
 fi
 log "Model ready: $(ls -lh "$MODEL_GGUF")"
 

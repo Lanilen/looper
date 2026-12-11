@@ -17,7 +17,7 @@
     "min_cpu_cores": 32,
     "min_cpu_ram_gb": 128,
     "max_dph": 5.60,
-    "exclude_host_ids": [572018]
+    "exclude_host_ids": [572018, 1801]
   },
   "upload_paths": [
     "/srv/fast/vast-staging/qwen35_9b_bf16/vast_bundle_slim",
