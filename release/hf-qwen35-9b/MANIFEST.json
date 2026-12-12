@@ -3,15 +3,15 @@
   "base_model": "Qwen/Qwen3.5-9B",
   "base_model_relation": "adapter",
   "license": "mit",
-  "total_files": 76,
-  "total_payload_bytes": 217162344,
+  "total_files": 77,
+  "total_payload_bytes": 217537299,
   "has_pending_markers": false,
   "recommended_cli_flags": "--loop-passes 4 --loop-halt-thr 0.98 --loop-omega 0.15 --loop-skip-thr-think 0.995 --loop-skip-thr-answer 0.85 --pantheon-effort medium --temp 0 --rw-temp-mode step --rw-temp-val 0.4 --rw-temp-step-offset 1 --rw-temp-cooloff-mult 1.5 --rw-temp-cool-after-think --code-splice-only --code-strict-guard --code-max-rewinds 4 --code-rewind-alpha 1.0",
   "files": [
     {
       "path": "README.md",
-      "bytes": 33301,
-      "sha256": "5450a04346ae236ad59297a8eb42504c786b1c4a173ad00ea1ebc32e5ac69376"
+      "bytes": 33395,
+      "sha256": "c2445ba65ef2eec663f374f045905ae38c6ba65048abbe924875578df7dd186a"
     },
     {
       "path": "LICENSE",
@@ -377,6 +377,11 @@
       "path": "assets/length_bucket_and_throughput.png",
       "bytes": 259779,
       "sha256": "d41fa824c263f84a44448fe0c42958ab129b5c13c348f8fb538d66ecad6871d6"
+    },
+    {
+      "path": "assets/bf16_official_9suites.png",
+      "bytes": 374861,
+      "sha256": "c65b9d7a667443c87ebaf21b93fc4c8889b3e2292d19072431aae5716b0ba8be"
     }
   ]
 }

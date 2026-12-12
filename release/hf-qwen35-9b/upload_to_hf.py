@@ -56,6 +56,7 @@ ASSET_NAMES = (
     "gamma_settling_law.png",
     "final400_budget_curves.png",
     "length_bucket_and_throughput.png",
+    "bf16_official_9suites.png",
 )
 
 FORBIDDEN_PATTERNS = (

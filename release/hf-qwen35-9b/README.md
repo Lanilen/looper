@@ -112,6 +112,8 @@ During `<think>` generation, the Navigator runs four coordinated mechanisms:
 
 ### 1. Official External Leaderboards (All 9 Benchmarks, `21,333` Items — Full BF16)
 
+![Official 9-Suite BF16 Scoreboard and MMLU-Pro Breakdown](assets/bf16_official_9suites.png)
+
 All official leaderboard numbers below were measured on a **single frozen checkpoint** in native `llama.cpp` BF16 across `1920X + R9700` Vulkan and `RTX 5090` CUDA, using an `f16` KV cache, zero expert skipping, deterministic `temp = 0.0`, 0-shot `<think>`, and strict closed-think grading:
 
 | Official Benchmark (`n`) | Cap | **Frozen `9B` + This Kit (BF16)** | Reference (`Looped Qwen3.8-27B`¹ / Other) | Mean Tok | Cuts | Notes |

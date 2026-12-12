@@ -12,13 +12,35 @@ Built and verified on hybrid Gated DeltaNet + Full-Attention models (`Qwen3.5-9B
 
 ![Looper Two-Tier Adaptive Recurrent Depth & Single Committed GDN State](docs/assets/architecture_flow.png)
 
-- **Zero base-weight drift:** Base weights stay 100% frozen. On 9B, the stack runs natively at `Q4_K_XL` in `llama.cpp` with a 34 MiB FP16 loop sidecar and a 35 MiB CPU Pantheon sidecar — **5.7 GiB total**.
+- **Zero base-weight drift:** Base weights stay 100% frozen. On 9B, the stack runs natively in `llama.cpp` with a `34 MiB` FP16 loop sidecar in VRAM and a `34.26 MiB` CPU Pantheon `v2.2` sidecar — **`5.7 GiB` total** on `Q4_K_XL`.
 - **Zero-init identity:** Every gate and `lora_b` starts at zero, so an untrained adapter reproduces the exact stock model at any `T`.
 - **Single Committed GDN State (`--shared-gdn`):** One canonical recurrent state per GDN layer (4× smaller recurrent cache, bit-exact `B=1` vs. batched parity).
 
 ---
 
-## Headline Results (`Qwen3.5-9B-UD-Q4_K_XL`, `1920X + R9700`, `llama.cpp` Vulkan, `f16` KV)
+## Headline Results (`Qwen3.5-9B`, 100% Frozen Backbone)
+
+### 1. Official External Leaderboards (All 9 Benchmarks, `21,333` Items — Full BF16)
+
+![Official 9-Suite BF16 Scoreboard and MMLU-Pro Breakdown](docs/assets/bf16_official_9suites.png)
+
+Evaluated on a single frozen sidecar kit (`Looper Dr.GRPO v2` + `Pantheon v2.2` + `768 GDNHeadGates` + `Delphi`) in native `llama.cpp` BF16 with `f16` KV cache, deterministic `temp = 0.0`, 0-shot `<think>`, and strict closed-think grading:
+
+| Official Benchmark (`n`) | Cap | **Frozen `9B` + Bicameral (BF16)** | Mean Tok | Cuts | Notes |
+|---|---:|---:|---:|---:|---|
+| **`GSM8K test` (`1,319`)** | `16K` | **`95.68%`** (`1,262/1,319`) | `1,891` | `18` | `100% apollo`; `94.0%` Delphi precision |
+| **`MATH-500` (`500`)** | `32K` | **`85.00%`** (`425/500`) | `6,665` | `30` | `100% apollo`; `89.6%` Delphi |
+| **`AIME 24/25/26` (`90`)** | `32K` / `64K`\* | **`56.67%`** / **`60.00%`** (`51` / `54`) | — | `9` → `4` | `2024: 46.7%`, `2025: 63.3%`, **`2026: 70.0%`** (`64K`\*) |
+| **`BBH` (`6,511`, 27-task)** | `16K` | **`86.81%`** macro (`86.91%` micro) | `3,043` | `385` | Official `bbh_cot_zeroshot`; **`89.41%`** 26-task ex-`dyck_languages` |
+| **`MMLU-Pro` (`12,032`)**† | `16K` | **`74.88%`** (`9,009/12,032`) | `6,262` | `1,480` | 0-shot pass@1 (`74.46%` macro; `86.0%` Delphi; `bio 90.0%`, `math 86.4%`) |
+| **`MBPP` / `MBPP+` (`378`)** | `16K` | **`88.62%`** / **`75.40%`** (`335` / `285`) | `1,134` | `7` | Base (`test_list`) / strict 35× `test_plus`; `100% artemis` |
+| **`HumanEval+` (`164`)** | `16K` | **`85.98%`** (`141/164`) | `918` | `1` | Strict 80× EvalPlus (**`+3.1 pp`** over `Looped Qwen3.8-27B`); `100% artemis` |
+| **`HumanEvalFix` (`164`)** | `16K` | **`92.68%`** (`152/164`) | `847` | **`0`** | `HumanEvalPack` Python; `100% hephaestus`, `0` cuts |
+| **`LiveCodeBench v6` (`175`)** | `32K` | **`49.14%`** (`86/175`) | `18,381` | `55` | **`100.0%` Easy (`43/43`)**, `51.9%` Med, `20.0%` Hard; `100% artemis` |
+
+*\*`AIME 64K` reran only the `9` verified non-looping `32K` cap cuts at `64K`, closing `5/9` via Delphi and solving `+3`. †Standard `MMLU-Pro` is officially 5-shot CoT; our full `12,032` run is strictly 0-shot `<think>` pass@1.*
+
+### 2. Reserved `400`-Problem Efficiency & Budget Study (`Q4_K_XL`, `1920X + R9700`, `f16` KV)
 
 ![Final-400 Budget Curves & Token Reduction](docs/assets/final400_budget_curves.png)
 

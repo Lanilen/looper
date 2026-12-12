@@ -1,8 +1,51 @@
 # Looped Qwen3.5: Results
 
-> **2026-12-09 update:** Controlled 400-problem (`100 × 4`, 32K) `Q4_K_XL` Full-Kit v2 vs. HF-recommended Baseline benchmark, `LongBench-v2 128K`, and `llama-loop-9b-v2` (`52.5 tok/s`) results added at the top. Historical pre-review 0.8B tables at the bottom are kept strictly for record ([REVIEW_2026-12-02.md](REVIEW_2026-12-02.md)).
+> **2026-12-13 update:** Complete **9-suite Official BF16 External Leaderboards (`21,333` items)** added at the top, covering `GSM8K`, `MATH-500`, `AIME 24/25/26`, full 27-subtask `BBH`, full `MMLU-Pro`, `MBPP` / `MBPP+`, `HumanEval+`, `HumanEvalFix`, and `LiveCodeBench v6` on our single frozen `9B` sidecar kit (`Looper Dr.GRPO v2` + `Pantheon v2.2` + `768 GDNHeadGates` + `Delphi`). Controlled `Q4_K_XL` `Final-400`, `LongBench-v2 128K`, and historical tables follow below.
 
 See [README.md](../README.md) for overview, [ARCHITECTURE.md](ARCHITECTURE.md), [GAMMA_AND_EARLY_EXIT.md](GAMMA_AND_EARLY_EXIT.md), [TRAINING.md](TRAINING.md), [EVOLUTION_LOGLINE.md](EVOLUTION_LOGLINE.md), and [DATA_AND_REQUIREMENTS.md](DATA_AND_REQUIREMENTS.md).
+
+---
+
+## Qwen3.5-9B Official Full BF16 External Leaderboards (All 9 Benchmarks, `21,333` Items, 2026-12-13)
+
+![Official 9-Suite BF16 Scoreboard and MMLU-Pro Breakdown](assets/bf16_official_9suites.png)
+
+Evaluated natively in `llama.cpp` BF16 across `1920X + R9700` Vulkan and `RTX 5090` CUDA on a single frozen sidecar configuration (`qwen35-9b-loop-drgrpo-v2.gguf` + `qwen35-9b-pantheon-v2_2-gates-p45.gguf` with `768` learned `GDNHeadGates`, `pre_thr=0.45`, `onset_thr=0.50`, `Delphi effort=medium`), using `f16` KV cache, zero expert skipping, deterministic `temp = 0.0`, 0-shot `<think>`, and strict closed-think grading:
+
+| Official Benchmark (`n`) | Cap | **Frozen `9B` + Bicameral (BF16)** | Closed | Cuts | Mean Tok | Key Breakdown / Notes |
+|---|---:|---:|---:|---:|---:|---|
+| **`GSM8K test` (`1,319`)** | `16K` | **`95.68%`** (`1,262/1,319`) | `98.6%` | `18` | `1,891` | `100% apollo`; `94.0%` Delphi precision |
+| **`MATH-500` (`500`)** | `32K` | **`85.00%`** (`425/500`) | `94.0%` | `30` | `6,665` | `100% apollo`; `89.6%` Delphi (`380/424`); `25/30` cuts were loops |
+| **`AIME 24/25/26` (`90`)** | `32K` | **`56.67%`** (`51/90`) | `90.0%` | `9` | — | `2024: 14/30 (46.67%)`, `2025: 17/30 (56.67%)`, `2026: 20/30 (66.67%)` |
+| **`AIME 24/25/26` (`90`, `64K`\* rerun)** | `64K`\* | **`60.00%`** (`54/90`) | `95.6%` | `4` | — | `2024: 14/30 (46.67%)`, `2025: 19/30 (63.33%)`, **`2026: 21/30 (70.00%)`** |
+| **`BBH` (`6,511`, 27 subtasks)** | `16K` | **`86.81%`** macro (`86.91%` micro) | `94.1%` | `385` | `3,043` | `5,659/6,511` (`bbh_cot_zeroshot`); **`89.41%`** 26-task ex-`dyck_languages` (`19.2%`); `3,957` Delphi |
+| **`MMLU-Pro` (`12,032`)**† | `16K` | **`74.88%`** (`9,009/12,032`) | `87.7%` | `1,480` | `6,262` | 0-shot pass@1 (`74.46%` macro; `85.38%` closed prec; `86.0%` Delphi across `9,380` closures) |
+| **`MBPP` / `MBPP+` (`378`)** | `16K` | **`88.62%`** / **`75.40%`** (`335` / `285`) | `98.1%` | `7` | `1,134` | `evalplus/mbppplus` base (`test_list`) / strict 35× `test_plus`; `100% artemis` |
+| **`HumanEval+` (`164`)** | `16K` | **`85.98%`** (`141/164`) | `99.4%` | `1` | `918` | `evalplus/humanevalplus` strict 80× tests (**`+3.1 pp`** vs. `Looped Qwen3.8-27B` `82.9%`); `100% artemis` |
+| **`HumanEvalFix` (`164`, Py)** | `16K` | **`92.68%`** (`152/164`) | **`100.0%`** | **`0`** | `847` | `bigcode/humanevalpack` Python; `100% hephaestus`, `91.9%` Delphi |
+| **`LiveCodeBench v6` (`175`)** | `32K` | **`49.14%`** (`86/175`) | `68.6%` | `55` | `18,381` | **`Easy 43/43 (100.0%)`**, `Med 27/52 (51.9%)`, `Hard 16/80 (20.0%)`; `100% artemis`; `71.7%` Delphi |
+
+*\*`AIME 64K` reran only the `9` verified non-looping `32K` cap cuts at `64K`; `5/9` closed cleanly via Delphi and `+3` solved (`2025:10`, `2025:17`, `2026:18`). †Standard `MMLU-Pro` is officially 5-shot CoT; our full `12,032` run is strictly 0-shot `<think>` pass@1. On `318` overlapping `MMLU-Pro` items run independently across two separate `8× RTX 5090` clusters, `316/318` (`99.4%`) matched character-for-character and grade-for-grade.*
+
+### Full 14-Subject `MMLU-Pro` Breakdown (`12,032` Items, 0-Shot BF16)
+
+| Category | Score | Accuracy | Closed | Avg Tok | Delphi Precision |
+|---|---:|---:|---:|---:|---:|
+| biology | 645 / 717 | **89.96%** | 96.5% | 4,033 | 94.2% (604) |
+| math | 1,167 / 1,351 | **86.38%** | 89.4% | 6,102 | **96.3%** (1,007) |
+| economics | 725 / 844 | **85.90%** | 98.0% | 4,001 | 89.3% (713) |
+| physics | 1,069 / 1,299 | **82.29%** | 88.1% | 7,120 | 93.7% (1,056) |
+| chemistry | 913 / 1,132 | **80.65%** | 86.0% | 7,861 | 93.9% (932) |
+| psychology | 638 / 798 | **79.95%** | 96.6% | 3,694 | 84.0% (657) |
+| business | 620 / 789 | **78.58%** | 86.9% | 5,862 | 90.4% (603) |
+| computer science | 310 / 410 | **75.61%** | 85.9% | 6,627 | 88.4% (301) |
+| health | 602 / 818 | **73.59%** | 93.4% | 5,047 | 80.8% (693) |
+| other | 634 / 924 | **68.61%** | 90.0% | 4,936 | 76.7% (700) |
+| philosophy | 337 / 499 | **67.54%** | 90.4% | 5,013 | 74.4% (402) |
+| history | 256 / 381 | **67.19%** | 96.3% | 4,315 | 71.4% (329) |
+| engineering | 558 / 969 | 57.59% | 65.6% | 10,632 | 88.0% (601) |
+| law | 535 / 1,101 | 48.59% | 76.9% | 8,404 | 64.3% (782) |
+| **Overall** | **9,009 / 12,032** | **74.88%** | **87.7%** | **6,262** | **86.0% (9,380)** |
 
 ---
 

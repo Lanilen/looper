@@ -457,9 +457,113 @@ def make_length_bucket_and_throughput() -> None:
     print(f"wrote {out}")
 
 
+# ---------------------------------------------------------------------------
+# Figure 5: Complete 9-Suite Official BF16 Scoreboard & MMLU-Pro 14-Subject
+# ---------------------------------------------------------------------------
+def make_bf16_official_9suites() -> None:
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.4, 6.2), gridspec_kw={"width_ratios": [1.14, 1.0]})
+
+    # Panel A: All 9 official BF16 suites (9B-Bicameral vs 0.8B-Bicameral)
+    suites = [
+        "GSM8K (1,319)",
+        "HumanEvalFix (164)",
+        "MBPP Base (378)",
+        "BBH-27 Macro (6,511)",
+        "HumanEval+ 80x (164)",
+        "MATH-500 (500)",
+        "MBPP+ 35x (378)",
+        "MMLU-Pro 0-shot (12,032)",
+        "AIME 24/25/26 (90)*",
+        "LiveCodeBench v6 (175)",
+    ]
+    v9b  = [95.68, 92.68, 88.62, 86.81, 85.98, 85.00, 75.40, 74.88, 60.00, 49.14]
+    v08b = [59.29, 12.20, 29.37, 47.73, 23.17, 42.40, 24.87, 32.41,  0.00,  7.43]
+
+    y = np.arange(len(suites))
+    h = 0.36
+    b9  = ax1.barh(y - h / 2, v9b,  height=h, color=C_BLUE, alpha=0.92, label="9B-Bicameral (frozen 9B)", zorder=3)
+    b08 = ax1.barh(y + h / 2, v08b, height=h, color=C_TEAL, alpha=0.82, label="0.8B-Bicameral (frozen 0.8B)", zorder=3)
+
+    # Mark Looped Qwen3.8-27B on HumanEval+ (82.9%) for apples-to-apples context
+    he_idx = suites.index("HumanEval+ 80x (164)")
+    ax1.scatter([82.9], [he_idx - h / 2], marker="D", s=46, color=C_AMBER, edgecolor=C_TEXT,
+                linewidth=0.8, zorder=5, label="Looped Qwen3.8-27B (82.9% HE+)")
+
+    for rect, val in zip(b9, v9b):
+        extra = ""
+        if abs(val - 49.14) < 0.01:
+            extra = "  (100% Easy)"
+        elif abs(val - 60.00) < 0.01:
+            extra = "  (56.7% @32K)"
+        ax1.text(val + 1.2, rect.get_y() + rect.get_height() / 2,
+                 f"{val:.1f}%{extra}", va="center", ha="left",
+                 fontsize=8.2, fontweight="bold", color=C_TEXT)
+    for rect, val in zip(b08, v08b):
+        ax1.text(val + 1.2, rect.get_y() + rect.get_height() / 2,
+                 f"{val:.1f}%", va="center", ha="left",
+                 fontsize=7.6, color="#0F766E")
+
+    ax1.set_yticks(y)
+    ax1.set_yticklabels(suites, fontsize=8.6)
+    ax1.invert_yaxis()
+    ax1.set_xlim(0, 114)
+    ax1.set_xlabel("Accuracy (%, 0-Shot <think>, Deterministic temp = 0.0)")
+    ax1.set_title("A. Official BF16 Leaderboards (All 9 Suites, 21,333 Items)", pad=34)
+    ax1.grid(axis="x", color=C_GRID, linestyle="--", linewidth=0.7, zorder=0)
+    ax1.legend(loc="upper center", bbox_to_anchor=(0.48, 1.085), ncol=2,
+               frameon=False, fontsize=7.9, columnspacing=1.0, handletextpad=0.5)
+    ax1.spines["top"].set_visible(False)
+    ax1.spines["right"].set_visible(False)
+
+    # Panel B: 9B MMLU-Pro 14-Subject Breakdown + Delphi Precision
+    cats = [
+        "Biology", "Math", "Economics", "Physics", "Chemistry",
+        "Psychology", "Business", "Comp. Sci.", "Health", "Other",
+        "Philosophy", "History", "Engineering", "Law",
+    ]
+    acc    = [89.96, 86.38, 85.90, 82.29, 80.65, 79.95, 78.58, 75.61, 73.59, 68.61, 67.54, 67.19, 57.59, 48.59]
+    delphi = [94.2,  96.3,  89.3,  93.7,  93.9,  84.0,  90.4,  88.4,  80.8,  76.7,  74.4,  71.4,  88.0,  64.3]
+
+    y2 = np.arange(len(cats))
+    bar_colors = [C_BLUE if a >= 74.88 else "#64748B" for a in acc]
+    bars2 = ax2.barh(y2, acc, height=0.64, color=bar_colors, alpha=0.88, label="Overall Acc (0-shot)", zorder=3)
+    ax2.scatter(delphi, y2, marker="D", s=34, color=C_AMBER, edgecolor=C_TEXT, linewidth=0.6,
+                label="Delphi Precision (86.0% avg)", zorder=5)
+    ax2.axvline(74.88, color=C_PURPLE, linestyle=":", linewidth=1.3, zorder=4,
+                label="Overall Micro Avg (74.88%)")
+
+    for rect, a, d in zip(bars2, acc, delphi):
+        cy = rect.get_y() + rect.get_height() / 2
+        # Bar accuracy label cleanly inside bar's right end
+        ax2.text(a - 1.5, cy, f"{a:.1f}%", va="center", ha="right",
+                 fontsize=7.6, fontweight="bold", color="#FFFFFF", zorder=6)
+        # Delphi precision label cleanly to the right of the diamond
+        ax2.text(d + 1.6, cy, f"{d:.1f}%", va="center", ha="left",
+                 fontsize=7.4, color="#B45309", zorder=6)
+
+    ax2.set_yticks(y2)
+    ax2.set_yticklabels(cats, fontsize=8.5)
+    ax2.invert_yaxis()
+    ax2.set_xlim(0, 108)
+    ax2.set_xlabel("Accuracy (bars) & Delphi Closure Precision (diamonds) (%)")
+    ax2.set_title("B. 9B MMLU-Pro by Subject (12,032 Items, 0-Shot)", pad=34)
+    ax2.grid(axis="x", color=C_GRID, linestyle="--", linewidth=0.7, zorder=0)
+    ax2.legend(loc="upper center", bbox_to_anchor=(0.48, 1.085), ncol=2,
+               frameon=False, fontsize=7.8, columnspacing=1.0, handletextpad=0.5)
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_visible(False)
+
+    fig.tight_layout(pad=1.2)
+    out = ASSETS / "bf16_official_9suites.png"
+    fig.savefig(out)
+    plt.close(fig)
+    print(f"wrote {out}")
+
+
 if __name__ == "__main__":
     make_architecture_flow()
     make_gamma_settling_law()
     make_final400_budget_curves()
     make_length_bucket_and_throughput()
-    print("All 4 documentation graphics generated cleanly.")
+    make_bf16_official_9suites()
+    print("All 5 documentation graphics generated cleanly.")
