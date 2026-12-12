@@ -1,5 +1,5 @@
 """Pure-stdlib unit tests for looper.evalsettle (incomplete gamma + right-censored MLE/BIC recovery).
-Runs with zero torch/scipy dependencies (safe on xandros or any CPU host)."""
+Runs with zero torch/scipy dependencies (safe on any CPU host)."""
 import importlib.util
 import math
 import os

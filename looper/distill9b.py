@@ -7,7 +7,7 @@ functional tests), and writes exact HF token IDs (`prompt_ids`, `gen_ids`, `thin
 ready for `looper.train --traces`.
 
 Supports deterministic sharding (`--shard i/N`) and resumable append-only state so two
-R9700 cards on perseus can distill in parallel and merge cleanly.
+R9700 GPUs can distill in parallel and merge cleanly.
 
 Usage:
   python -m looper.distill9b \

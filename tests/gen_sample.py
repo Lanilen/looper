@@ -1,5 +1,5 @@
 """Sampled thinking generation on a few GSM8K test items at T=1 (stock), as the trace stage runs it: finish reasons,
-thinking lengths, accuracy, and the start and the tail of some answers (12-02: p_think_bench's traces on perseus got
+thinking lengths, accuracy, and the start and the tail of some answers (12-02: p_think_bench's traces on 1920X + R9700 got
 29/3000 right with the median at the 4,096 cap; is the ROCm decode path sane?).
   LOOPER_N=16 LOOPER_MAX_NEW=4096 python tests/gen_sample.py
 """
