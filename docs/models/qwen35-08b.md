@@ -2,7 +2,7 @@
 
 - **Base model:** `Qwen/Qwen3.5-0.8B` (frozen BF16 for both training and `llama.cpp` serving — `1.6 GiB`)
 - **Target hardware:** `14600KF + RTX 4070 Ti` (12 GB VRAM) for training; also verified on `1920X + RX480x2` / `Vega` / `R9700` Vulkan.
-- **Role in the project:** Fast mechanical testbed (validated `--scale-ranks`, `--no-rem`, `HaltingHead`, `--shared-gdn`, `CodeBlockTracker`, Deferred Code-Block Splice, and 2+ Rewind Heat Gradient) and standalone ultra-compact `0.8B` Full-Kit track (maintained in sibling `bicameral` repo).
+- **Role in the project:** Fast mechanical testbed and standalone ultra-compact `0.8B` Full-Kit track (maintained in sibling `bicameral` repo). It validated `--scale-ranks`, `--no-rem`, `HaltingHead`, `--shared-gdn`, `CodeBlockTracker`, Deferred Code-Block Splice, and the 2+ Rewind Heat Gradient before scaling to `9B`.
 
 ---
 
@@ -26,7 +26,7 @@ Unlike `Qwen3.5-9B`, stock `Qwen3.5-0.8B` solved only **`29 / 3,000` (`0.97%`)**
 ### Stage 1 — Mixed Curriculum (`45%` Synthetic + `55%` Curated `<2K` Traces)
 1. **Procedural Direct Latent Tasks (`45%`, zero download):** `looper/tasks.py` (`--mix-source "v3+rg_chain"`, `2,000` tasks, `steps_range = 4..9`): `chain_sum`, `machine_v2`, `pointer`, `py_trace`.
 2. **Curated Multi-Domain Traces (`55%`, `loop_train_traces.jsonl` = `11,604` traces `<2K` tok, `120` held-out val):**
-   - `9,124` `<think>` + `2,480` direct traces across 12 domains (`math`, `code_algo`, `code_swe`, `stem_science`, `logic_verified`, `tabular_data`, `tool_agent`, `precise_if`, `persona_creative`, `chat_analysis`, `general_qa`, `multilingual`), drawn from `Dolci v2`, `Nemotron`, `SmolTalk2`, and `Tulu3`.
+   - `9,124` `<think>` + `2,480` direct traces across 12 domains drawn from `Dolci v2`, `Nemotron`, `SmolTalk2`, and `Tulu3`: `math`, `code_algo`, `code_swe`, `stem_science`, `logic_verified`, `tabular_data`, `tool_agent`, `precise_if`, `persona_creative`, `chat_analysis`, `general_qa`, and `multilingual`.
    - Strictly decontaminated (`surviving_eval_overlaps: 0` across 10 eval benchmarks) AND **`0` exact overlap** with the 5,200-prompt Pantheon pool.
 3. **General KL Retention (`20%` of steps):** `lam_kl = 0.10`, `lam_stop = 0.0`.
 

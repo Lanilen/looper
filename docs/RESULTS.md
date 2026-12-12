@@ -10,7 +10,7 @@ See [README.md](../README.md) for overview, [ARCHITECTURE.md](ARCHITECTURE.md), 
 
 ![Final-400 Budget Curves & Token Reduction](assets/final400_budget_curves.png)
 
-Controlled 400-problem reserved benchmark (`MATH-500 [0:100]`, `GSM8K [0:100]`, `BBH tracking_shuffled_objects [64:164]`, `MBPP+ [104:204]`, `-c 34816`, `f16` KV, `max_new = 32,768`, exact `bicameral` grader) on `Qwen3.5-9B-UD-Q4_K_XL.gguf` (`5.6 GiB`) + `qwen35-9b-loop-drgrpo-v2.gguf` (`34 MiB` FP16 VRAM) + `qwen35-9b-pantheon-v2.gguf` (`35 MiB` CPU L3):
+Controlled 400-problem reserved benchmark on `Qwen3.5-9B-UD-Q4_K_XL.gguf` (`5.6 GiB`) + `qwen35-9b-loop-drgrpo-v2.gguf` (`34 MiB` FP16 VRAM) + `qwen35-9b-pantheon-v2.gguf` (`35 MiB` CPU L3). The suite covers `MATH-500 [0:100]`, `GSM8K [0:100]`, `BBH-TSO [64:164]` (`tracking_shuffled_objects` 5 & 7), and `MBPP+ [104:204]` at `-c 34816`, `f16` KV, `max_new = 32,768`, scored with the exact `bicameral` grader:
 
 | Suite (`n=100`) | Arm | Acc (`32K`) | Fin OK | Cuts | Delphi OK | Tok Mean / Med | tok/s | Wall |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -176,7 +176,7 @@ Extra passes beat the loop's own single pass on long sums, but the control match
 ### Single Committed GDN State (`--shared-gdn`) & Easy-Token Skip-Dropout (`1920X + R9700`, 2026-12-06)
 Architectural fix for the hybrid-GDN `B=1` `SkipGate` dilemma: instead of keeping `T` independent GDN recurrent state streams (where `T=1` skipping either overwrote looped GDN memory or left it stale), all passes read pre-step $S_{t-1}$ and commit a single canonical GDN state $S_t^{(p^*)}$ from the exiting pass (4× smaller GDN cache, bit-exact `B=1` vs batched parity).
 - **v1 (`stage1_shared_gdn`, blind random `--skip-drop-frac 0.75 --skip-drop-max 0.50`):** Proved true `B=1` `SkipGate` wall-clock speedup (`-10.6%`: `1,989s` vs `2,226s`, zero trace bloat), but uniform skip-dropout dropped hard math/code/`</think>` tokens and regressed 4-domain macro `-9.4 pp` (`68.0% → 58.6%`, `HumanEvalFix-32` `68.8%`).
-- **v2 (`stage1_shared_gdn_v2`, easy-token-only `--skip-drop-ce 0.25 --skip-drop-frac 0.40 --skip-drop-max 0.35`, `</think>` excluded):** Stronger heads (`HaltingHead AUROC T2=0.8190 / T3=0.7672`, `SkipGateHead AUROC=0.8945`, `lora_logit_share=0.1215`, `T1 0.2117 → T2 0.1925`, latent `12.9% → 32.5%`), zero early-closure collapse, and **`-23.0%` real `B=1` wall-clock speedup**:
+- **v2 (`stage1_shared_gdn_v2`, easy-token-only `--skip-drop-ce 0.25 --skip-drop-frac 0.40 --skip-drop-max 0.35`, `</think>` excluded):** Stronger heads, zero early-closure collapse, and **`-23.0%` real `B=1` wall-clock speedup**. Head metrics: `HaltingHead AUROC T2=0.8190 / T3=0.7672`, `SkipGateHead AUROC=0.8945`, `lora_logit_share=0.1215`, `T1 0.2117 → T2 0.1925`, and latent accuracy `12.9% → 32.5%`:
 
 | Domain (Greedy Think) | Vanilla Greedy | Old Stage-1 (4× GDN) | v1 Quality (`blind`) | **v2 Quality (`easy-only`)** | v2 `skip85/t95` (`45–50%` skip) | **v2 `skip85/t99` (`20–35%` skip)** |
 |---|---:|---:|---:|---:|---:|---:|

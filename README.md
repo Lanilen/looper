@@ -12,7 +12,7 @@ Built and verified on hybrid Gated DeltaNet + Full-Attention models (`Qwen3.5-9B
 
 ![Looper Two-Tier Adaptive Recurrent Depth & Single Committed GDN State](docs/assets/architecture_flow.png)
 
-- **Zero base-weight drift:** Base weights stay 100% frozen (and run natively at `Q4_K_XL` in `llama.cpp` with a 34 MiB FP16 loop sidecar + 35 MiB CPU Pantheon sidecar = **5.7 GiB total** for 9B).
+- **Zero base-weight drift:** Base weights stay 100% frozen. On 9B, the stack runs natively at `Q4_K_XL` in `llama.cpp` with a 34 MiB FP16 loop sidecar and a 35 MiB CPU Pantheon sidecar — **5.7 GiB total**.
 - **Zero-init identity:** Every gate and `lora_b` starts at zero, so an untrained adapter reproduces the exact stock model at any `T`.
 - **Single Committed GDN State (`--shared-gdn`):** One canonical recurrent state per GDN layer (4× smaller recurrent cache, bit-exact `B=1` vs. batched parity).
 
@@ -22,7 +22,7 @@ Built and verified on hybrid Gated DeltaNet + Full-Attention models (`Qwen3.5-9B
 
 ![Final-400 Budget Curves & Token Reduction](docs/assets/final400_budget_curves.png)
 
-Controlled 400-problem reserved benchmark (`MATH-500 [0:100]`, `GSM8K [0:100]`, `BBH tracking_shuffled_objects [64:164]`, `MBPP+ [104:204]`, `32,768` token cap, exact `bicameral` grader) comparing stock `Qwen3.5-9B-UD-Q4_K_XL` at official Hugging Face recommended thinking settings against **Full-Kit v2** (`Loop Dr.GRPO v2 + SkipGate + Pantheon v2 + Delphi`, greedy `temp=0, pp=0`):
+Controlled 400-problem reserved benchmark comparing stock `Qwen3.5-9B-UD-Q4_K_XL` at official Hugging Face recommended thinking settings against **Full-Kit v2** (`Loop Dr.GRPO v2 + SkipGate + Pantheon v2 + Delphi`, greedy `temp=0, pp=0`). The suite covers `MATH-500 [0:100]`, `GSM8K [0:100]`, `BBH-TSO [64:164]` (`tracking_shuffled_objects` 5 & 7), and `MBPP+ [104:204]` at a `32,768` token cap with the exact `bicameral` grader:
 
 | Suite (`n=100` each) | Stock HF Baseline (`Q4_K_XL`) | **Full-Kit v2 (`Q4_K_XL`, `t=0`)** | Token Reduction (Mean / Median) | Wall Time (Base → Full-Kit) |
 |---|---:|---:|---:|---:|
@@ -42,7 +42,7 @@ Controlled 400-problem reserved benchmark (`MATH-500 [0:100]`, `GSM8K [0:100]`, 
 | **`<= 16,384` tokens** | 88.75% | **91.75%** | **+3.00 pp** |
 | **`<= 32,768` tokens** | 91.25% | **92.25%** | **+1.00 pp** |
 
-- **Faster end-to-end than stock:** Running ~2.15 looped passes + Pantheon + Delphi at **50–58 tok/s** (optimized `llama-loop-9b-v2`, 2.3× faster than initial `llama.cpp` port and 8.2× faster than PyTorch BF16) finishes **72.9 minutes faster** than 80 tok/s stock `Q4_K_XL` because it solves problems in **45% fewer tokens**.
+- **Faster end-to-end than stock:** Running ~2.15 looped passes + Pantheon + Delphi at **50–58 tok/s** finishes **72.9 minutes faster** than 80 tok/s stock `Q4_K_XL` because it solves problems in **45% fewer tokens**. The optimized `llama-loop-9b-v2` backend runs 2.3× faster than the initial `llama.cpp` port and 8.2× faster than PyTorch BF16.
 - **Pure-recurrence causal proof (Looper standalone, no Pantheon):** A matched-data, matched-LoRA 1-pass control (`ctrl_T1L_mixed`, lower static CE `0.1893`) scored **+0.0 pp over stock** on both `GSM8K-48` (`60.4%`) and `MATH-500-32` (`40.6%`), while Looper (`lora_logit_share = 10.8%`, **89.2% pure recurrence**) jumped **+14.6 pp on GSM8K (`75.0%`)** and **+12.5 pp on MATH-500 (`53.1%`)**.
 
 ---

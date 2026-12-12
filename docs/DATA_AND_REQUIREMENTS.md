@@ -29,7 +29,7 @@ For exact per-model recipes, see the **[docs/models/](models/README.md)** direct
 
 ## 2. Looper vs. Pantheon Data Footprint (Summary)
 
-Looper requires **dramatically less external data** than Pantheon because Looper teaches *how to iterate a frozen core* (mostly driven by procedural zero-download synthetic latent tasks + a compact set of thinking traces), whereas Pantheon trains 12 domain-specialized contradiction/routing heads across broad prompt distributions:
+Looper requires **dramatically less external data** than Pantheon because Looper only teaches *how to iterate a frozen core*, driven mostly by procedural zero-download synthetic latent tasks plus a compact set of thinking traces, whereas Pantheon trains 12 domain-specialized contradiction and routing heads across broad prompt distributions:
 
 | Component | Synthetic / Procedural Data (Zero Download) | External Prompt / Trace Data | Role |
 |---|---|---|---|
@@ -77,7 +77,7 @@ Download from Hugging Face (with standard `huggingface_hub` / `datasets`) into y
 Self-distillation step (`looper.distill9b`): run stock `Qwen3.5-9B` on `pool9b.jsonl`, keep only machine-verified correct traces under `4,096` tokens → yields **`1,913` clean on-policy traces (`traces9b.jsonl`)**.
 
 ### C. 0.8B Curated Trace Corpus (`loop_train_traces.jsonl` — `11,604` traces)
-Because stock `Qwen3.5-0.8B` could not self-distill (`0.97%` solve rate at 4K cap), 0.8B Looper Stage 1 used curated `<2K` traces (`9,124` think + `2,480` direct across 12 domains, strictly disjoint from both the 5,200-prompt Pantheon pool and all eval suites) drawn from:
+Because stock `Qwen3.5-0.8B` could not self-distill (`0.97%` solve rate at 4K cap), 0.8B Looper Stage 1 used curated `<2K` traces — `9,124` think and `2,480` direct across 12 domains, strictly disjoint from both the 5,200-prompt Pantheon pool and all eval suites — drawn from:
 - `allenai/Dolci-Think-SFT` / `Dolci v2` (Math, Python Algorithms, Nemotron Code, STEM, SYNTHETIC-2, TableGPT, Precise IF, Wildchat, Aya, CoCoNot/WildGuard)
 - `nvidia/Llama-Nemotron-Post-Training-Dataset` (`math_v1.1`, `code_v1.1`, `science`)
 - `HuggingFaceTB/smoltalk2` (think tool-calling, table_gpt, system chats)

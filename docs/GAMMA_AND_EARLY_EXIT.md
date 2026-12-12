@@ -40,7 +40,7 @@ Look at the two regimes revealed by the stratified PMF:
 
 1. **Two totally distinct populations of tokens:**
    - **84% of low-entropy tokens** (syntax, formatting, predictable continuations) are **already converged at `T=1`** before the first recurrent pass even runs. Spending passes 2–4 on them is pure wasted FLOPs.
-   - **High-entropy decision tokens ($H \ge 1.0$)** are **NOT monotonically decaying from `T=1`** — they have a **sharp interior mode at `T=2` (`61.6%`)** ($k = 4.89 \gg 1$, meaning an *increasing* hazard from `T=1` to `T=2`, the exact signature of a Gamma waiting time for a multi-step computation to complete!), followed by a heavy tail of hard tokens (`11.3%` at $\varepsilon=0.05$, `24.3%` at $\varepsilon=0.02$) that genuinely need `T=3` or `T=4`.
+   - **High-entropy decision tokens ($H \ge 1.0$)** are **NOT monotonically decaying from `T=1`** — they have a **sharp interior mode at `T=2` (`61.6%`)**, followed by a heavy tail of hard tokens (`11.3%` at $\varepsilon=0.05$, `24.3%` at $\varepsilon=0.02$) that genuinely need `T=3` or `T=4`. The fitted shape parameter $k = 4.89 \gg 1$ implies an *increasing* hazard from `T=1` to `T=2` — the exact signature of a Gamma waiting time for a multi-step computation to complete.
 2. **Consequence for architecture design:**
    - A single pass-`p` exit gate wastes a full extra core pass on the 84% of boilerplate tokens that never needed pass 2 in the first place.
    - A geometric prior or uncalibrated exit threshold either starves the `T=2` interior mode or over-iterates already-settled `T=2` tokens through passes 3–4 where contractive step norms (`0.214 → 0.044 → 0.044`) turn into residual drift!
@@ -60,7 +60,7 @@ $$p_{\text{skip}} = \sigma\big(W_2\,\text{SiLU}(W_1 f_{\text{skip}})\big) \qquad
 - **Supervision target:** Binary label $y_{\text{skip}} = 1$ iff Pass 0 (decoded through `coda_lora=True`!) matches $T_{\max}$'s argmax AND $\text{CE}^{(1)} \le \text{CE}^{(T_{\max})} + 0.05$, with **`</think>` and EOS explicitly forbidden** from being labeled skippable.
 - **Why `coda_lora=True` on `T=1` skips is critical:** Skipping core passes must NOT revert the coda to stock weights — keeping `coda_lora=True` preserves the adapter's concise `</think>` closure policy even on skipped tokens.
 - **Measured performance on 9B:** **`SkipGateHead AUROC = 0.890–0.899`** on `130,564` held-out tokens:
-  - At `skip_thr = 0.995` inside `<think>` and `0.85` in the answer: skips **`35–61%` of tokens at `T=1`** (scaling automatically by domain: `39.3%` on `MATH-500`, `49.7%` on `GSM8K`, `60.9%` on `BBH`, `58.4%` on `MBPP+`) with **`+0.00012` nats** CE delta!
+  - At `skip_thr = 0.995` inside `<think>` and `0.85` in the answer, `SkipGateHead` skips **`35–61%` of tokens at `T=1`** with just **`+0.00012` nats** CE delta, scaling automatically by domain: `39.3%` on `MATH-500`, `49.7%` on `GSM8K`, `60.9%` on `BBH`, and `58.4%` on `MBPP+`.
   - In true `B=1` decoding under `--shared-gdn`, cuts real wall-clock time by **`−23.0%`** while matching or exceeding `SkipGate OFF` accuracy!
 - **Why pure threshold calibration beat state-drift filtering:** We tested filtering `y_skip` by hidden-state shift (`--skip-max-rel-shift 0.12`), and it **hurt** both AUROC (`0.8945 → 0.8615`) and live accuracy (`−6.3 pp` GSM8K, `−3.1 pp` MMLU-Pro) because `rel_shift` is nearly identical between settled (`0.0893`) and unsettled (`0.0894`) tokens. Pure logit-based supervision + tight `<think>` threshold (`0.99`–`0.995`) strictly won.
 
