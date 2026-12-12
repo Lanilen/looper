@@ -1,0 +1,27 @@
+{
+  "label": "qwen35-9b-bf16-lcb-stock-hf",
+  "image": "vastai/base-image:cuda-12.8.1-cudnn-devel-ubuntu24.04-py312-2026-11-20",
+  "disk_gb": 120,
+  "remote_in_dir": "/workspace/in",
+  "remote_results_dir": "/workspace/results",
+  "search": {
+    "type": "on-demand",
+    "verified": true,
+    "gpu_name": "RTX 5090",
+    "num_gpus": 4,
+    "min_cuda": 12.8,
+    "min_disk_gb": 120,
+    "min_inet_down_mbps": 200,
+    "min_inet_up_mbps": 150,
+    "min_reliability": 0.97,
+    "min_cpu_cores": 16,
+    "min_cpu_ram_gb": 64,
+    "max_dph": 3.00,
+    "exclude_host_ids": [572018, 1801, 707713]
+  },
+  "upload_paths": [
+    "/srv/fast/vast-staging/qwen35_9b_bf16/vast_bundle_slim",
+    "/srv/fast/vast-staging/qwen35_9b_bf16/lcb_v6_32k_stock_hf.jsonl"
+  ],
+  "notes": "4x RTX 5090 on-demand burst for stock Qwen3.5-9B-BF16 baseline on LiveCodeBench v6 test6.jsonl (175 items @ 32K, official HF coding thinking settings: temp=0.6, top_p=0.95, top_k=20, pp=0.0)."
+}
