@@ -14,8 +14,8 @@
 - **Scaled ranks (`--scale-ranks`):** `lora_rank = 12` (`alpha = 24`), `entry_rank = 96`, `mixer_rank = 96`
 - **Heads:** `HaltingHead` (`hidden = 64`), `SkipGateHead` (`hidden = 64`), `--no-rem`, `--shared-gdn`
 - **Total trainable adapter params:** **17.80M** (`0.19%` of 9B)
-- **GGUF v3 sidecar:** `qwen35-9b-loop-drgrpo-v2.gguf` — `68 MiB` on disk (**`34 MiB` FP16** at runtime in `llama-loop-9b-v2`)
-- **Pantheon sidecar (optional Full-Kit):** `anchor_layer = 11`, `monitor_layer = 19`, `gdn_dim = 96`, `35 MiB` GGUF v3 (CPU L3-resident)
+- **GGUF v3 sidecar:** `qwen35-9b-loop-drgrpo-v2.gguf` — `67.93 MiB` on disk (**`34 MiB` FP16** at runtime in `llama-loop-9b-v2`)
+- **Pantheon sidecar (Full-Kit `v2.2`):** `qwen35-9b-pantheon-v2_2-gates-p45.gguf` — `anchor_layer = 11`, `monitor_layer = 19`, `gdn_dim = 96`, `24 × 32 = 768` learned `GDNHeadGates` (`val_best_nll = 0.7429`), `pre_thr = 0.45 / onset_thr = 0.50`, `34.26 MiB` GGUF v3 (`8.98M` total / `~1.5M` active params, CPU L3-resident)
 
 ---
 
@@ -52,6 +52,8 @@
 ## 4. Verified Inference Operating Point & Headline Metrics
 
 - **Loop flags:** `--loop-passes 4 --loop-halt-thr 0.98 --loop-omega 0.15 --loop-skip-thr-think 0.995 --loop-skip-thr-answer 0.85`
+- **Pantheon `v2.2` router (`scripts/refit_router_v22_9b.py`):** Warm-start `S2` (`v2.1` + `90` pre-2024 `TACO-verified` anchors in `artemis`, `3,579` total, L2-anchored at `10.0`, `val_top1 = 97.91%`), patching only the `6` decoupled router tensors (`541` tensors bit-exact frozen): `175/175 artemis` on `LCB v6` with `0` routing flips across `HumanEval+`, `HumanEvalFix`, `MBPP+`, `GSM8K`, `MATH-500`, and `AIME`.
 - **Settling audit (`rlvr_drgrpo_sgdn_v2_skip`):** `HaltingHead AUROC` `T2=0.8101 / T3=0.7491`, `SkipGateHead AUROC = 0.8897` (`skip=0.99` → `29.9%` skip, `+0.00012` nats).
 - **Throughput (`1920X + R9700`, `Q4_K_XL`, `f16` KV):** **`52.5 tok/s`** Full-Kit (`50–58 tok/s` across Final-400) vs. `80–85 tok/s` plain stock.
 - **Final-400 (`100 × 4`, 32K, `Q4_K_XL`):** **92.25% (`369/400`)** vs. Stock HF Baseline **91.25% (`365/400`)**, **−45.0% tokens**, **−15.1% faster wall time** (`409.9m` vs `482.8m`), **`+41.25 pp` at `<=2K`** (`73.0%` vs `31.75%`), **`+27.50 pp` at `<=4K`** (`83.5%` vs `56.0%`).
+- **Official Full BF16 Leaderboards (`7/9` locked; `MMLU-Pro` & `LCB v6` finishing):** `GSM8K` **`95.68%`**, `MATH-500` **`85.00%`**, `AIME 24/25/26` **`56.67%`** (`32K`) / **`60.00%`** (`64K` rerun of 9 non-looping cuts; `2026: 70.0%` — vs. `0.00%` capacity ceiling on frozen `0.8B`), `BBH-27 (6,511)` **`86.81%`** macro (`89.41%` 26-task ex-`dyck_languages`), `MBPP+` **`88.62%`**, `HumanEval+` **`85.98%`**, `HumanEvalFix` **`92.68%`** (`0` cuts). Unlike `0.8B`, `9B` carries pre-code planning solo under single-god `artemis`/`hephaestus` routing.

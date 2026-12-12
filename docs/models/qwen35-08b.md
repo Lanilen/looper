@@ -13,8 +13,8 @@
 - **Coda LoRA:** `[16, 20)` (1 aligned macro-block = 4 layers)
 - **Ranks:** `lora_rank = 4` (`alpha = 8`, via `--scale-ranks`), `entry_rank = 64`, `mixer_rank = 64`
 - **Heads:** `HaltingHead` (`hidden = 64`), `SkipGateHead` (`hidden = 64`), `--no-rem`, `--shared-gdn`
-- **Total trainable adapter params:** **2.48M** (`0.31%` of 0.8B)
-- **Pantheon sidecar:** `anchor_layer = 7`, `monitor_layer = 15`, `11 MiB` GGUF v3
+- **Total trainable adapter params:** **2.62M** (`10.00 MiB` GGUF v3, `qwen35-0.8b-loop-shared-gdn.gguf`)
+- **Pantheon sidecar (`v2.1`):** `anchor_layer = 7`, `monitor_layer = 15`, `gdn_dim = 72`, `18 × 16 = 288` learned `GDNHeadGates`, **`10.69 MiB`** GGUF v3 (`2.79M` total / `~780K` active params, `92.3%` 12-way router top-1)
 
 ---
 
@@ -51,4 +51,5 @@ Unlike `Qwen3.5-9B`, stock `Qwen3.5-0.8B` solved only **`29 / 3,000` (`0.97%`)**
 - **Key differences from 9B:**
   - **`omega = 0.0`** (LoopCD extrapolation is off on 0.8B; 9B uses `0.15`).
   - **Looser exit thresholds (`halt=0.92`, `skip=0.95`):** 0.8B settles slightly less sharply than 9B, so `0.92 / 0.95` hits the optimal speed/accuracy Pareto point.
-  - **16K natural answer ceiling:** On 0.8B, virtually no valid answers land past 8K–16K (anything beyond 16K is a loop), making `16K` the locked final benchmark cap.
+  - **16K natural answer ceiling:** On `0.8B`, `0 / 1,200` audited `32K` traces produced a correct answer past `8,192` tokens (anything beyond `8K–16K` is an unrecoverable loop), making `16K` the locked final benchmark cap (whereas `9B` still extracts signal at `16K–32K` on `MATH-500` and `32K–64K` on `AIME`).
+- **Final official BF16 headline scores (`21,333` items across all 9 suites, 0-shot `<think>`):** Reserved `2×2` macro **`48.50%`** vs. `22.75%` stock (`-73%` KV); `MATH-500` **`42.40%`**, `GSM8K` **`59.29%`** (100% zero-shot, `0` `gsm8k_train`), `BBH-27 (6,511)` **`47.26%`** micro / **`47.73%`** macro, `MMLU-Pro (12,032)` **`32.41%`** (0-shot), `MBPP` / `MBPP+` **`29.37%` / `24.87%`**, `HumanEval+` **`23.17%`** (`v2` `athena`) / `17.68%` (`v2.1` `artemis` — disjoint mixed-skill union `27.4%`), `HumanEvalPack` **`12.20%`**, `LiveCodeBench v6` **`7.43%`** (`30.2%` Easy), `AIME 24/25/26` **`0.00%`** (backbone capacity ceiling vs. `60.00%` on `9B`).
