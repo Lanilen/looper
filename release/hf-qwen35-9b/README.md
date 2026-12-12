@@ -49,7 +49,7 @@ The name **Bicameral** nods to Julian Jaynes's *The Origin of Consciousness in t
 
 > **Qwen3.5-Bicameral Family:** `qwen-3.5-0.8B-Bicameral` *(0.8B sister release)* · `qwen-3.5-9B-Bicameral` *(this repository)*
 >
-> **[PRE-RELEASE DRAFT]** 7 of 9 official BF16 leaderboards are locked; final `MMLU-Pro` (`12,032`) and `LiveCodeBench v6` (`175`) scores are currently finishing before public upload.
+> **[PRE-RELEASE DRAFT]** 8 of 9 official BF16 leaderboards are locked; final `LiveCodeBench v6` (`175`) scores are currently finishing before public upload.
 
 ---
 
@@ -63,7 +63,7 @@ Whereas the sister `0.8B` release rescues a small model from severe `<think>` co
 
 The Bicameral stack solves this without touching a single base weight by pairing a **micro recurrent-depth adapter (`Looper`)** with a **macro metacognitive supervisor (`Pantheon v2.2` + `768 GDNHeadGates` + `Delphi`)**. Across our reserved 400-problem `32K` suite on `Q4_K_XL` (`1920X + R9700`), the full sidecar stack beats stock `Q4_K_XL` at official HF thinking settings (**`92.25%` vs. `91.25%`**, including `+6.0 pp` on `MBPP+`) while cutting generated tokens by **`45.0%`** (`3,194` vs. `5,806` mean tokens; `2.2×` shorter median on `MATH-500`, `5.2×` shorter on `MBPP+`). Under tight token budgets, the gap widens dramatically — **`+41.25 pp` at `2K`** (`73.00%` vs. `31.75%`) and **`+27.50 pp` at `4K`** (`83.50%` vs. `56.00%`) — finishing the 400-problem suite **`15.1%` faster in end-to-end wall-clock time** (`409.9m` vs. `482.8m`).
 
-Across our full official BF16 external leaderboard battery — `21,333` items evaluated on a single frozen checkpoint with deterministic `temp = 0.0` and 0-shot `<think>` — `qwen-3.5-9B-Bicameral` reaches **`95.68%` on `GSM8K`**, **`85.00%` on `MATH-500`**, **`60.00%` on `AIME 24/25/26`** (`56.67%` at `32K`), **`86.81%` macro on full 27-subtask `BBH`** (`86.91%` micro across `6,511` items; `89.41%` excluding `dyck_languages`), **`88.62%` on `MBPP` / `75.40%` on strict `MBPP+`**, and **`92.68%` on `HumanEvalFix`** (`0` cap hits). On `AIME 2026`, rerunning the 9 verified non-looping `32K` cuts at `64K` lifts accuracy to **`70.00%`**, and on strict EvalPlus **`HumanEval+`** (`80×` expanded tests) the frozen `9B` stack reaches **`85.98%`**, surpassing the 3× larger `Looped Qwen3.8-27B` (`82.9%`) by **`+3.1 pp`**.
+Across our full official BF16 external leaderboard battery — `21,333` items evaluated on a single frozen checkpoint with deterministic `temp = 0.0` and 0-shot `<think>` — `qwen-3.5-9B-Bicameral` reaches **`95.68%` on `GSM8K`**, **`85.00%` on `MATH-500`**, **`60.00%` on `AIME 24/25/26`** (`56.67%` at `32K`), **`86.81%` macro on full 27-subtask `BBH`** (`86.91%` micro across `6,511` items; `89.41%` excluding `dyck_languages`), **`74.88%` on full `MMLU-Pro`** (`9,009 / 12,032` strictly 0-shot), **`88.62%` on `MBPP` / `75.40%` on strict `MBPP+`**, and **`92.68%` on `HumanEvalFix`** (`0` cap hits). On `AIME 2026`, rerunning the 9 verified non-looping `32K` cuts at `64K` lifts accuracy to **`70.00%`**, and on strict EvalPlus **`HumanEval+`** (`80×` expanded tests) the frozen `9B` stack reaches **`85.98%`**, surpassing the 3× larger `Looped Qwen3.8-27B` (`82.9%`) by **`+3.1 pp`**.
 
 ![Final-400 Budget Curves & Token Reduction](assets/final400_budget_curves.png)
 
@@ -122,7 +122,7 @@ All official leaderboard numbers below were measured on a **single frozen checkp
 | **`MATH-500` (`500`)** | `32K` | **`85.00%`** (`425/500`) | — | `6,665` | `30` | `100% apollo`; `89.6%` Delphi; `25/30` cuts were loops |
 | **`AIME 24/25/26` (`90`)** | `32K` / `64K`\* | **`56.67%`** (`32K`) / **`60.00%`** (`64K`\*) | `0.00%` on frozen `0.8B` | — | `9` → `4` | `2024: 46.7%`, `2025: 63.3%`, **`2026: 70.0%`** (`64K`\*) |
 | **`BBH` (`6,511`, 27-task)** | `16K` | **`86.81%`** macro (`86.91%` micro) | `Qwen2.5-72B` `~79–83%`, `DeepSeek-V3` `87.5%` | `3,043` | `385` | Official `bbh_cot_zeroshot`; **`89.41%`** 26-task ex-`dyck_languages` |
-| **`MMLU-Pro` (`12,032`)**† | `16K` | `[PENDING FINAL BF16]` | — | — | — | 0-shot pass@1 strict closed-think (see note †) |
+| **`MMLU-Pro` (`12,032`)**† | `16K` | **`74.88%`** (`9,009/12,032`) | — | `6,262` | `1,480` | 0-shot pass@1 (`74.46%` macro; `86.0%` Delphi; see †) |
 | **`MBPP` / `MBPP+` (`378`, EvalPlus)** | `16K` | **`88.62%`** / **`75.40%`** (`335` / `285`) | `83.1%` `MBPP+` (`Looped Qwen3.8-27B`¹) | `1,134` | `7` | Base (`test_list`) / strict 35× `test_plus`; `100% artemis` |
 | **`HumanEval+` (`164`, EvalPlus)** | `16K` | **`85.98%`** (`141/164`) | `82.9%` (`Looped Qwen3.8-27B`¹) | `918` | `1` | **`+3.1 pp`** vs. 3× larger Looped 27B; `100% artemis` |
 | **`HumanEvalFix` (`164`, Py)** | `16K` | **`92.68%`** (`152/164`) | — | `847` | **`0`** | `HumanEvalPack` Python; `100% hephaestus`, `0` cap hits |
@@ -141,12 +141,28 @@ On `GSM8K`, the frozen `9B` stack reaches **`95.68%`** (`1,262/1,319`, `1,891` m
 Evaluated across all `6,511` items of BIG-Bench Hard using official `lm-evaluation-harness` `bbh_cot_zeroshot` scoring, the frozen `9B` stack hits **`86.81%` 27-task macro / `86.91%` micro (`5,659/6,511`)** at `3,043` mean tokens (`3,957` Delphi closures, `1,345` rewinds). Four subtasks hit a perfect **`100.0%`** (`tracking_shuffled_objects_{3,5,7}`, `web_of_lies`), with twelve more between `90.4%` and `99.6%`. The lone outlier is `dyck_languages` (`19.2%`), where strict greedy `temp = 0.0` fell into deterministic bracket-counting loops — across the other 26 subtasks, macro accuracy is **`89.41%`**. *Protocol note:* this is generative `<think>` CoT evaluation — comparable to `Qwen2.5-72B` (`~79–83%`) and `DeepSeek-V3` (`87.5%`), and distinct from non-CoT `acc_norm` log-probability leaderboards like `leaderboard_bbh`.
 
 **Broad Knowledge & STEM (`MMLU-Pro`, `12,032` Items, †).**
-`[PENDING FINAL BF16]` — All `12,032` `MMLU-Pro` questions are evaluated strictly **0-shot, pass@1, strict closed-think** (matching the sister `0.8B` protocol). Because official `MMLU-Pro` is **5-shot CoT**, our 0-shot numbers are not directly comparable to 5-shot leaderboards; we state the exact 0-shot protocol transparently and will publish the full 14-category breakdown below upon completion.
+We evaluated all `12,032` `MMLU-Pro` questions strictly **0-shot, pass@1, strict closed-think** (matching the sister `0.8B` protocol), scoring **`74.88%` micro (`9,009/12,032`, `74.46%` 14-subject macro)** at `87.7%` closure, `6,262` mean tokens, **`85.38%` closed-item precision**, and **`86.0%` Delphi precision** across `9,380` Delphi closures (`6,536` rewinds). Standard `MMLU-Pro` is officially **5-shot CoT**, whereas our run is strictly **0-shot** — so it is not directly comparable to 5-shot leaderboards. Rather than rerun `12,032` items 5-shot, we report our exact 0-shot protocol and full 14-category breakdown below:
 
 <details>
-<summary>Full 14-Category MMLU-Pro Breakdown (12,032 items, 0-shot pass@1, strict closed-think) — [PENDING FINAL BF16]</summary>
+<summary>Full 14-Category MMLU-Pro Breakdown (12,032 items, 0-shot pass@1, strict closed-think)</summary>
 
-*Final 14-subject table will be populated once all `12,032 / 12,032` items finish.*
+| Category | Score | Accuracy | Closed | Avg Tok | Delphi Precision |
+|---|---:|---:|---:|---:|---:|
+| biology | 645 / 717 | **89.96%** | 96.5% | 4,033 | 94.2% (604) |
+| math | 1,167 / 1,351 | **86.38%** | 89.4% | 6,102 | 96.3% (1,007) |
+| economics | 725 / 844 | **85.90%** | 98.0% | 4,001 | 89.3% (713) |
+| physics | 1,069 / 1,299 | **82.29%** | 88.1% | 7,120 | 93.7% (1,056) |
+| chemistry | 913 / 1,132 | **80.65%** | 86.0% | 7,861 | 93.9% (932) |
+| psychology | 638 / 798 | **79.95%** | 96.6% | 3,694 | 84.0% (657) |
+| business | 620 / 789 | **78.58%** | 86.9% | 5,862 | 90.4% (603) |
+| computer science | 310 / 410 | **75.61%** | 85.9% | 6,627 | 88.4% (301) |
+| health | 602 / 818 | **73.59%** | 93.4% | 5,047 | 80.8% (693) |
+| other | 634 / 924 | **68.61%** | 90.0% | 4,936 | 76.7% (700) |
+| philosophy | 337 / 499 | **67.54%** | 90.4% | 5,013 | 74.4% (402) |
+| history | 256 / 381 | **67.19%** | 96.3% | 4,315 | 71.4% (329) |
+| engineering | 558 / 969 | **57.59%** | 65.6% | 10,632 | 88.0% (601) |
+| law | 535 / 1,101 | **48.59%** | 76.9% | 8,404 | 64.3% (782) |
+| **Overall** | **9,009 / 12,032** | **74.88%** | **87.7%** | **6,262** | **86.0% (9,380)** |
 
 </details>
 
