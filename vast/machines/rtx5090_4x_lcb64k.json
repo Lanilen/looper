@@ -1,0 +1,29 @@
+{
+  "label": "qwen35-9b-bf16-lcb64k-9cuts",
+  "image": "vastai/base-image:cuda-12.8.1-cudnn-devel-ubuntu24.04-py312-2026-11-20",
+  "disk_gb": 120,
+  "remote_in_dir": "/workspace/in",
+  "remote_results_dir": "/workspace/results",
+  "search": {
+    "type": "on-demand",
+    "verified": true,
+    "gpu_name": "RTX 5090",
+    "num_gpus": 4,
+    "min_cuda": 12.8,
+    "min_disk_gb": 120,
+    "min_inet_down_mbps": 200,
+    "min_inet_up_mbps": 150,
+    "min_reliability": 0.97,
+    "min_cpu_cores": 16,
+    "min_cpu_ram_gb": 64,
+    "max_dph": 3.20,
+    "exclude_host_ids": [572018, 1801, 707713]
+  },
+  "upload_paths": [
+    "/srv/fast/vast-staging/qwen35_9b_bf16/vast_bundle_slim",
+    "/srv/fast/vast-staging/qwen35_9b_bf16/qwen35-9b-loop-drgrpo-v2.gguf",
+    "/srv/fast/vast-staging/qwen35_9b_bf16/qwen35-9b-pantheon-v2_2-gates-p45.gguf",
+    "/srv/fast/vast-staging/qwen35_9b_bf16/lcb_v6_9cuts_64k.jsonl"
+  ],
+  "notes": "4x RTX 5090 on-demand burst for the 9 verified non-looping Hard LiveCodeBench v6 32K cuts rerun at 64K (ctx=68608) with surgical Olympus v2.2."
+}
