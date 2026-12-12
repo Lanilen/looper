@@ -4,14 +4,14 @@
   "base_model_relation": "adapter",
   "license": "mit",
   "total_files": 77,
-  "total_payload_bytes": 217537299,
+  "total_payload_bytes": 217537670,
   "has_pending_markers": false,
   "recommended_cli_flags": "--loop-passes 4 --loop-halt-thr 0.98 --loop-omega 0.15 --loop-skip-thr-think 0.995 --loop-skip-thr-answer 0.85 --pantheon-effort medium --temp 0 --rw-temp-mode step --rw-temp-val 0.4 --rw-temp-step-offset 1 --rw-temp-cooloff-mult 1.5 --rw-temp-cool-after-think --code-splice-only --code-strict-guard --code-max-rewinds 4 --code-rewind-alpha 1.0",
   "files": [
     {
       "path": "README.md",
-      "bytes": 33395,
-      "sha256": "c2445ba65ef2eec663f374f045905ae38c6ba65048abbe924875578df7dd186a"
+      "bytes": 34838,
+      "sha256": "79b268cd07bf5484de67ba76cf351ada83f199e42f2750815440ee0a005a11fb"
     },
     {
       "path": "LICENSE",
@@ -380,8 +380,8 @@
     },
     {
       "path": "assets/bf16_official_9suites.png",
-      "bytes": 374861,
-      "sha256": "c65b9d7a667443c87ebaf21b93fc4c8889b3e2292d19072431aae5716b0ba8be"
+      "bytes": 373789,
+      "sha256": "bf482a993960b73a9427bbbfa5f32aec23fcc3cb78ce6a82d6587fa4c174eb2c"
     }
   ]
 }
