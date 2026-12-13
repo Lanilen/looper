@@ -12,6 +12,8 @@ Because base weights remain untouched, there is zero catastrophic forgetting and
 
 Across all 9 official BF16 benchmarks (`21,333` items), the frozen `Qwen3.5-9B` + Bicameral stack reaches **`95.68%` GSM8K**, **`85.00%` MATH-500**, **`60.00%` AIME 24/25/26** (`70.0%` on AIME 26), **`86.81%` BBH-27**, **`74.88%` 0-shot MMLU-Pro**, **`85.98%` HumanEval+**, **`92.68%` HumanEvalFix**, and **`49.14%` LiveCodeBench v6** (`100%` Easy). On the reserved `400`-problem `Q4_K_XL` efficiency study, it beats stock accuracy (`92.25%` vs `91.25%`) while cutting generated tokens by **45.0%** and finishing **15.1% faster end-to-end**.
 
+This all got started with Jason Titus' [LoopedQwen](https://github.com/jasontitus/loopedqwen), so if you want to see bigger models with looping fully implemented, that's your destination! This was used with Qwen 3.5 9B/0.8B to implement the [Bicameral adapters](https://huggingface.co/Lanilen/qwen-3.5-0.8B-Bicameral)
+
 ---
 
 ## How It Works
