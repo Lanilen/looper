@@ -47,7 +47,8 @@ datasets:
 
 The name **Bicameral** nods to Julian Jaynes's *The Origin of Consciousness in the Breakdown of the Bicameral Mind* — a split cognitive architecture where one chamber acts while a second, quieter chamber ("the gods" — hence **Pantheon**, **Olympus**, the **Dodekatheon**, and **Delphi**) watches for trouble and intervenes at decisive moments. If that sounds too abstract, think of the **Driver / Navigator** model from Extreme Programming pair programming: the frozen base LLM is the **Driver**, focused tactically on generating the next token and working through the immediate step, while Pantheon is the **Navigator** overseeing the broader trajectory — catching dead ends and loops early, steering back from off-track branches before they pollute the context, and calling time once the solution has converged.
 
-> **Qwen3.5-Bicameral Family:** `qwen-3.5-0.8B-Bicameral` *(0.8B sister release)* · `qwen-3.5-9B-Bicameral` *(this repository)*
+> **Qwen3.5-Bicameral Family:** [`qwen-3.5-0.8B-Bicameral`](https://huggingface.co/Lanilen/qwen-3.5-0.8B-Bicameral) *(0.8B sister release)* · `qwen-3.5-9B-Bicameral` *(this repository)*
+> **Code & Runtimes:** [`Lanilen/looper`](https://github.com/Lanilen/looper) · [`Lanilen/pantheon`](https://github.com/Lanilen/pantheon) · [`Lanilen/llama.cpp` (`loop-pantheon-preview`)](https://github.com/Lanilen/llama.cpp/tree/loop-pantheon-preview)
 
 ---
 
@@ -55,7 +56,7 @@ The name **Bicameral** nods to Julian Jaynes's *The Origin of Consciousness in t
 
 **`qwen-3.5-9B-Bicameral`** is a pair of lightweight plug-in sidecar adapters built for an untouched, **100% frozen [`Qwen/Qwen3.5-9B`](https://huggingface.co/Qwen/Qwen3.5-9B)** backbone. At runtime the active sidecars take `~68 MiB` total — `34 MiB` in VRAM for the FP16 Loop core (`0.19%` of the backbone's parameters) plus `34.26 MiB` in CPU L3 cache for the metacognitive supervisor. No base weights are modified or redistributed here; load a stock `Qwen3.5-9B` checkpoint — BF16 for full-precision parity, or 4-bit `Q4_K_XL` at `5.6 GiB` for fast local serving — and attach the sidecars at inference time.
 
-This project was kickstarted by Jason Titus's [**`loopedqwen`**](https://github.com/jasontitus/loopedqwen) work on recurrent-depth looping for frozen Qwen models — full credit to him for the looped-core foundation that got this whole exploration off the ground. Building on top of that recurrent-depth core, we add macro-block shared-GDN adaptive early exit (`SkipGateHead` + `HaltingHead`) and pair it with an external metacognitive supervisor (**Pantheon** + **Delphi**).
+This project was kickstarted by Jason Titus's [**`loopedqwen`**](https://github.com/jasontitus/loopedqwen) work on recurrent-depth looping for frozen Qwen models — full credit to him for the looped-core foundation that got this whole exploration off the ground. Building on top of that recurrent-depth core, we add macro-block shared-GDN adaptive early exit (`SkipGateHead` + `HaltingHead`, [**Looper**](https://github.com/Lanilen/looper)) and pair it with an external metacognitive supervisor ([**Pantheon**](https://github.com/Lanilen/pantheon) + **Delphi**).
 
 Whereas the sister `0.8B` release rescues a small model from severe `<think>` collapse (`22.75% → 48.50%`, `-73%` KV, pushing past stock `Qwen3.5-2B`), `Qwen3.5-9B` already possesses strong mathematical, logical, and coding knowledge — its bottleneck in thinking mode is **verbosity, tight-budget collapse, and compute efficiency**. Stock `9B` routinely burns `6,000–10,000` thinking tokens on problems it could resolve in a fraction of that budget, collapsing sharply when constrained to `2K` or `4K` tokens.
 
@@ -203,7 +204,7 @@ The advantage of Bicameral reasoning is even more pronounced when token budgets 
 | **`<= 32,768`** | `91.25%` | **`92.25%`** | **`+1.00 pp`** |
 
 Two additional controlled checks confirm the gains are genuinely architectural rather than quantization noise or LoRA memorization:
-- **BF16 ↔ `Q4_K_XL` parity (`GSM8K-32`, `2K` cap):** PyTorch BF16 (`26/32 = 81.2%`, `24` Delphi, `6.6 tok/s`) matched `llama.cpp` `Q4_K_XL` (`26/32 = 81.2%`, `22.8 tok/s`), reaching **`28/32 = 87.5%` at `52.5 tok/s`** on optimized `llama-loop-9b-v2`.
+- **BF16 ↔ `Q4_K_XL` parity (`GSM8K-32`, `2K` cap):** PyTorch BF16 (`26/32 = 81.2%`, `24` Delphi, `6.6 tok/s`) matched `llama.cpp` `Q4_K_XL` (`26/32 = 81.2%`, `22.8 tok/s`), reaching **`28/32 = 87.5%` at `52.5 tok/s`** on the optimized [`loop-pantheon-preview`](https://github.com/Lanilen/llama.cpp/tree/loop-pantheon-preview) Vulkan backend.
 - **Matched-control causal proof (Looper standalone, BF16):** A data-matched 1-pass LoRA control (`ctrl_T1L_mixed`, even with lower static CE `0.1893`) scored `+0.0 pp` over stock on both `GSM8K-48` (`60.4%`) and `MATH-500-32` (`40.6%`), while Stage-1 Looper (`lora_logit_share = 10.8%`) jumped **`+14.6 pp`** on `GSM8K-48` (`75.0%`) and **`+12.5 pp`** on `MATH-500-32` (`53.1%`).
 
 ![Outcome by Output Length & Throughput Ladder](assets/length_bucket_and_throughput.png)
@@ -212,7 +213,7 @@ Two additional controlled checks confirm the gains are genuinely architectural r
 
 ## Quickstart (`llama.cpp` Vulkan — Recommended)
 
-Download an untouched stock `Qwen3.5-9B` GGUF and run it with a `llama.cpp` build supporting `qwen35loop` and Pantheon v2 (`Polaris Anniversary Fork` / `loop-pantheon-preview`). Use BF16 for exact leaderboard parity, or `Qwen3.5-9B-UD-Q4_K_XL.gguf` for fast 8 GB+ local serving. Calibrated thresholds (`pre_thr = 0.45`, `onset_thr = 0.50`) and `768` learned `GDNHeadGates` are embedded directly inside the `v2.2` Pantheon GGUF:
+Download an untouched stock `Qwen3.5-9B` GGUF and run it with a `llama.cpp` build from the [Polaris Anniversary Fork (`loop-pantheon-preview` branch)](https://github.com/Lanilen/llama.cpp/tree/loop-pantheon-preview) supporting `qwen35loop` and Pantheon v2 (standalone [`recurrent-loop`](https://github.com/Lanilen/llama.cpp/tree/recurrent-loop) and [`pantheon`](https://github.com/Lanilen/llama.cpp/tree/pantheon) branches are also available). Use BF16 for exact leaderboard parity, or `Qwen3.5-9B-UD-Q4_K_XL.gguf` for fast 8 GB+ local serving. Calibrated thresholds (`pre_thr = 0.45`, `onset_thr = 0.50`) and `768` learned `GDNHeadGates` are embedded directly inside the `v2.2` Pantheon GGUF:
 
 ```bash
 # Optimal AMD RDNA4 (R9700) Vulkan env — do NOT set RADV_PERFTEST=transfer_queue
@@ -279,7 +280,7 @@ That framing explains its three main limitations — all of them data-structurin
 **Looking ahead:** Getting real rigor out of this idea means moving beyond retrofitting unstructured thinking traces — instead starting from an adaptable base model built to be trained on top of, and teaching it *structured thinking* with explicit branch and revision markers so rewind boundaries and GDN state blending become sharp and reliable by design.
 
 In addition, three `9B`-specific operational notes apply:
-- **Sidecars only:** Coupled to the frozen `Qwen/Qwen3.5-9B` representation space (BF16 or compatible quants like `UD-Q4_K_XL`); does not transfer directly to unrelated checkpoints. For an ultra-compact `~2.4 GiB` VRAM option, see the sister release **`qwen-3.5-0.8B-Bicameral`**.
+- **Sidecars only:** Coupled to the frozen `Qwen/Qwen3.5-9B` representation space (BF16 or compatible quants like `UD-Q4_K_XL`); does not transfer directly to unrelated checkpoints. For an ultra-compact `~2.4 GiB` VRAM option, see the sister release [**`qwen-3.5-0.8B-Bicameral`**](https://huggingface.co/Lanilen/qwen-3.5-0.8B-Bicameral).
 - **Sampling settings:** Designed for `temp = 0, presence_penalty = 0` baseline decoding with targeted `2+`-rewind temperature escalation (`--rw-temp-mode step`). High global `presence_penalty` (`1.5`) degrades bounded-budget reasoning on looped models.
 - **Very long contexts (`64K–128K`):** On `LongBench-v2 medium-32`, pure `temp = 0` still hit cap cuts at `32K`; keeping the `2+`-rewind heat gradient enabled is recommended for ultra-long contexts.
 
@@ -289,6 +290,7 @@ Taken together, the empirical picture is clear: excising polluting branches from
 
 ## License & Attribution
 
-- Sidecar weights and training code: **MIT License** (`Copyright (c) 2026 Lanilen`).
+- Sidecar weights and training code ([`Lanilen/looper`](https://github.com/Lanilen/looper), [`Lanilen/pantheon`](https://github.com/Lanilen/pantheon)): **MIT License** (`Copyright (c) 2026 Lanilen`).
+- Native `llama.cpp` runtime: [Polaris Anniversary Fork (`loop-pantheon-preview`)](https://github.com/Lanilen/llama.cpp/tree/loop-pantheon-preview) (MIT).
 - Base model [`Qwen/Qwen3.5-9B`](https://huggingface.co/Qwen/Qwen3.5-9B): **Apache-2.0** (not redistributed here; users remain subject to the base model's license).
 - Looped-core recipe adapted from [`jasontitus/loopedqwen`](https://github.com/jasontitus/loopedqwen) (MIT).

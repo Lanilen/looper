@@ -4,14 +4,14 @@
   "base_model_relation": "adapter",
   "license": "mit",
   "total_files": 77,
-  "total_payload_bytes": 217550425,
+  "total_payload_bytes": 217551510,
   "has_pending_markers": false,
   "recommended_cli_flags": "--loop-passes 4 --loop-halt-thr 0.98 --loop-omega 0.15 --loop-skip-thr-think 0.995 --loop-skip-thr-answer 0.85 --pantheon-effort medium --temp 0 --rw-temp-mode step --rw-temp-val 0.4 --rw-temp-step-offset 1 --rw-temp-cooloff-mult 1.5 --rw-temp-cool-after-think --code-splice-only --code-strict-guard --code-max-rewinds 4 --code-rewind-alpha 1.0",
   "files": [
     {
       "path": "README.md",
-      "bytes": 37173,
-      "sha256": "4dcbeb899bc87f87c2fff3de9efaedebce2624be0346a8bc61b09417369da93c"
+      "bytes": 38258,
+      "sha256": "59ecebcd248f7bf5b9974ca217802ca67ffd56a39389a4e09ff6b9ff276187d7"
     },
     {
       "path": "LICENSE",
