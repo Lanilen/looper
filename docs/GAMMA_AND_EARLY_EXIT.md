@@ -39,9 +39,9 @@ and fits four right-censored discrete survival models by exact MLE + AIC/BIC (pu
 3. **Negative Binomial($`r, p`$)** — 2 params, discrete Gamma-Poisson mixture.
 4. **Discretized Gamma($`k, \theta`$)** — 2 params, continuous Gamma CDF bins:
 
-   ```math
-   P(Y = y) = P\!\left(k,\frac{y+1}{\theta}\right) - P\!\left(k,\frac{y}{\theta}\right), \qquad P(Y \ge M) = 1 - P\!\left(k,\frac{M}{\theta}\right)
-   ```
+```math
+P(Y = y) = P\!\left(k,\frac{y+1}{\theta}\right) - P\!\left(k,\frac{y}{\theta}\right), \qquad P(Y \ge M) = 1 - P\!\left(k,\frac{M}{\theta}\right)
+```
 
 ### Measured Results on `130,564` Held-Out `Qwen3.5-9B` Trace Tokens (`settle_audit.json`, $\varepsilon = 0.05$)
 
@@ -107,13 +107,7 @@ If $`p_{\text{halt}} \ge \tau_{\text{halt}}`$, the loop exits immediately at pas
 #### Critical Prerequisite: `--no-rem` Pass Invariance + `--anytime` Supervision
 For exiting at `T=2` or `T=3` to produce valid representations without re-running the core, pass $p$ must be **independent of $`T_{\max}`$**:
 - `--no-rem` removes all remaining-pass (`rem_*`) tables from `WorkspaceEntry`, `Mixer`, and `LoRALinear`.
-- `--anytime` supervises the cross-entropy loss at **every** pass $`p = 1..T_{\max}-1`$ plus a **detached monotone improvement hinge**:
-
-  ```math
-  \mathcal{L}_{\text{mono}} = \text{ReLU}\!\big(\text{CE}_p - (1 - \mu)\,\text{CE}_{p-1}.\text{detach}()\big)
-  ```
-
-  (Detaching `prev` is mandatory — without `.detach()`, the hinge pushes earlier passes *worse* to satisfy the margin!)
+- `--anytime` supervises the cross-entropy loss at **every** pass $`p = 1..T_{\max}-1`$ plus a **detached monotone improvement hinge** $`\mathcal{L}_{\text{mono}} = \text{ReLU}\!\big(\text{CE}_p - (1 - \mu)\,\text{CE}_{p-1}.\text{detach}()\big)`$ (detaching `prev` is mandatory — without `.detach()`, the hinge pushes earlier passes *worse* to satisfy the margin!).
 - Verification: with `--anytime --no-rem`, fixed-$T$ accuracy and single-trajectory early-exit accuracy match to **4 decimal places** (`T2 22.2%, T3 23.0%, T4 21.8%`) with clean contractive step norms (`0.214 → 0.044 → 0.044` on 9B).
 
 #### Critical Operational Detail: Calibrating `halt_thr`
