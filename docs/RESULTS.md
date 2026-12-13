@@ -23,9 +23,23 @@ Evaluated natively in `llama.cpp` BF16 across `1920X + R9700` Vulkan and `RTX 50
 | **`MBPP` / `MBPP+` (`378`)** | `16K` | **`88.62%`** / **`75.40%`** (`335` / `285`) | `98.1%` | `7` | `1,134` | `evalplus/mbppplus` base (`test_list`) / strict 35× `test_plus`; `100% artemis` |
 | **`HumanEval+` (`164`)** | `16K` | **`85.98%`** (`141/164`) | `99.4%` | `1` | `918` | `evalplus/humanevalplus` strict 80× tests (**`+3.1 pp`** vs. `Looped Qwen3.8-27B` `82.9%`); `100% artemis` |
 | **`HumanEvalFix` (`164`, Py)** | `16K` | **`92.68%`** (`152/164`) | **`100.0%`** | **`0`** | `847` | `bigcode/humanevalpack` Python; `100% hephaestus`, `91.9%` Delphi |
-| **`LiveCodeBench v6`**‡ (`test6`, `175`) | `32K` | **`49.14%`** (`86/175`) | `68.6%` | `55` | `18,381` | **`Easy 43/43 (100.0%)`**, `Med 27/52 (51.9%)`, `Hard 16/80 (20.0%)`; `100% artemis`; `71.7%` Delphi (`64K` 9-cut rerun: `0/9` solved) |
+| **`LiveCodeBench v6`**‡ (`test6`, `175`) | `32K` | **`49.14%`** (`86/175`) | `68.6%` | `55` | `18,381` | Beats stock `9B-BF16` (`48.00%`, `79` cuts, `−40.3%` med tok); **`Easy 43/43 (100.0%)`**, `Med 27/52 (51.9%)`, `Hard 16/80 (20.0%)`; `64K` 9-cut rerun: `0/9` |
 
 *\*`AIME 64K` reran only the `9` verified non-looping `32K` cap cuts at `64K`; `5/9` closed cleanly via Delphi and `+3` solved (`2025:10`, `2025:17`, `2026:18`). †Standard `MMLU-Pro` is officially 5-shot CoT; our full `12,032` run is strictly 0-shot `<think>` pass@1. On `318` overlapping `MMLU-Pro` items run independently across two separate `8× RTX 5090` clusters, `316/318` (`99.4%`) matched character-for-character and grade-for-grade. ‡`LiveCodeBench v6` ran strictly on `test6.jsonl` (`2025-01-04` to `2025-04-06`, `175` problems: `112` AtCoder + `63` LeetCode, `45.7%` Hard) rather than the default `454`-problem window (`2024-08`–`2025-05`) or `1,055`-problem cumulative `v1–v6` set to minimize potential base-model pretraining contamination; because later shards skew harder, the wider `454`-problem set would likely score higher while being less informative. Rerunning all `9` verified non-looping Hard `32K` cuts at `64K` closed `3/9` and added `0/9`, confirming `32K` saturation.*
+
+### Apples-to-Apples `LiveCodeBench v6` (`test6.jsonl`, `175` Items @ `32K`, BF16)
+
+Stock `Qwen3.5-9B-BF16` evaluated at official HF coding thinking settings (`temp=0.6, top_p=0.95, top_k=20, pp=0.0`, `seed=42`, `92.0 tok/s` on RTX 5090) vs. **`9B-Bicameral`** (`temp=0.0`, `100% artemis`, `--code-splice-only`):
+
+| Split (`N`) | Stock `9B-BF16` (`t=0.6` HF) | **`9B-Bicameral` (`t=0.0`)** | Accuracy Delta | Mean Tokens | Cuts |
+|---|---:|---:|---:|---:|---:|
+| **Easy (`43`)** | `90.70%` (`39/43`) | **`100.00%`** (`43/43`) | **`+9.30 pp`** (`+4/-0`) | `9,398 → 4,498` (`−52.1%`) | `3 → 0` |
+| **Medium (`52`)** | **`59.62%`** (`31/52`) | `51.92%` (`27/52`) | `−7.69 pp` (`+4/-8`) | `23,788 → 16,159` (`−32.1%`) | `17 → 12` |
+| **Hard (`80`)** | `17.50%` (`14/80`) | **`20.00%`** (`16/80`) | **`+2.50 pp`** (`+7/-5`) | `31,019 → 27,286` (`−12.0%`) | `59 → 43` |
+| **Overall (`175`)** | **`48.00%`** (`84/175`) | **`49.14%`** (`86/175`) | **`+1.14 pp`** (`+15/-13`) | **`23,558 → 18,381` (`−22.0%`; med `28,000 → 16,711 = −40.3%`)** | **`79 → 55`** |
+
+- **Budget cutoffs (`n=175`):** `<=4K`: **`19.43%`** vs. `3.43%` (**`+16.00 pp`**, `5.7×`); `<=8K`: **`28.00%`** vs. `14.86%` (**`+13.14 pp`**); `<=16K`: **`40.57%`** vs. `28.57%` (**`+12.00 pp`**); `<=32K`: **`49.14%`** vs. `48.00%` (**`+1.14 pp`**).
+- **Diagnosis & mitigation:** Easy logic is strong enough solo for greedy code-looping to hit `43/43` while stock loses `4` items to temperature variance; Hard is a capacity-tail wash (`±4.5 pp` variance); Medium is where single-domain `--code-splice-only` (`55/55` cuts at `rw=0`) cannot unwind pre-code logic stalls and guard code simultaneously — the exact same mixed-skill ceiling seen earlier on `0.8B` (`HumanEval+` / `HumanEvalPack`). Practical mitigation today: split complex mixed logic+code problems into multi-step agentic passes (`athena` logic pass → `artemis`/`hephaestus` code pass); structural fix next: intra-trace phase-aware routing.
 
 ### Full 14-Subject `MMLU-Pro` Breakdown (`12,032` Items, 0-Shot BF16)
 

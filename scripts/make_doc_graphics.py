@@ -484,15 +484,18 @@ def make_bf16_official_9suites() -> None:
     b9  = ax1.barh(y - h / 2, v9b,  height=h, color=C_BLUE, alpha=0.92, label="9B-Bicameral (frozen 9B)", zorder=3)
     b08 = ax1.barh(y + h / 2, v08b, height=h, color=C_TEAL, alpha=0.82, label="0.8B-Bicameral (frozen 0.8B)", zorder=3)
 
-    # Mark Looped Qwen3.8-27B on HumanEval+ (82.9%) for apples-to-apples context
+    # Mark Looped Qwen3.8-27B on HumanEval+ (82.9%) and Stock Qwen3.5-9B-BF16 on LCB v6 test6 (48.0%)
     he_idx = suites.index("HumanEval+ 80x (164)")
+    lcb_idx = suites.index("LCB v6 test6 (175)")
     ax1.scatter([82.9], [he_idx - h / 2], marker="D", s=46, color=C_AMBER, edgecolor=C_TEXT,
                 linewidth=0.8, zorder=5, label="Looped Qwen3.8-27B (82.9% HE+)")
+    ax1.scatter([48.0], [lcb_idx - h / 2], marker="s", s=44, color=C_RED, edgecolor=C_TEXT,
+                linewidth=0.8, zorder=5, label="Stock 9B-BF16 HF (48.0% LCB)")
 
     for rect, val in zip(b9, v9b):
         extra = ""
         if abs(val - 49.14) < 0.01:
-            extra = "  (100% Easy)"
+            extra = "  (vs 48.0% stock; 100% Easy)"
         elif abs(val - 60.00) < 0.01:
             extra = "  (56.7% @32K)"
         ax1.text(val + 1.2, rect.get_y() + rect.get_height() / 2,

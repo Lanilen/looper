@@ -36,7 +36,7 @@ Evaluated on a single frozen sidecar kit (`Looper Dr.GRPO v2` + `Pantheon v2.2` 
 | **`MBPP` / `MBPP+` (`378`)** | `16K` | **`88.62%`** / **`75.40%`** (`335` / `285`) | `1,134` | `7` | Base (`test_list`) / strict 35× `test_plus`; `100% artemis` |
 | **`HumanEval+` (`164`)** | `16K` | **`85.98%`** (`141/164`) | `918` | `1` | Strict 80× EvalPlus (**`+3.1 pp`** over `Looped Qwen3.8-27B`); `100% artemis` |
 | **`HumanEvalFix` (`164`)** | `16K` | **`92.68%`** (`152/164`) | `847` | **`0`** | `HumanEvalPack` Python; `100% hephaestus`, `0` cuts |
-| **`LiveCodeBench v6`**‡ (`test6`, `175`) | `32K` | **`49.14%`** (`86/175`) | `18,381` | `55` | **`100.0%` Easy (`43/43`)**, `51.9%` Med (`27/52`), `20.0%` Hard (`16/80`); `100% artemis` |
+| **`LiveCodeBench v6`**‡ (`test6`, `175`) | `32K` | **`49.14%`** (`86/175`) | `18,381` | `55` | Beats stock `9B-BF16` (`48.00%`, `23.6K` mean / `28K` med tok, `79` cuts); **`100%` Easy** (`43/43` vs `39/43`), `51.9%` Med (`59.6%` stock), `20.0%` Hard (`17.5%` stock) |
 
 *\*`AIME 64K` reran only the `9` verified non-looping `32K` cap cuts at `64K`, closing `5/9` via Delphi and solving `+3`. †Standard `MMLU-Pro` is officially 5-shot CoT; our full `12,032` run is strictly 0-shot `<think>` pass@1. ‡`LiveCodeBench v6` ran strictly on `test6.jsonl` (`2025-01-04` to `2025-04-06`, `175` newest `v6` problems, `45.7%` Hard) rather than the wider `454`-problem window or `1,055`-problem `v1–v6` cumulative set to minimize base-model contamination risk; rerunning all `9` non-looping Hard `32K` cuts at `64K` added `0/9`, confirming `32K` saturation.*
 
