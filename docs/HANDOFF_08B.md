@@ -77,7 +77,7 @@ A `transformers` `DynamicCache` for `Qwen3.5` stores two completely different st
 When the **Driver** drafts tokens `t0 → t1`, the **Navigator** inspects/critiques (or detects a bad trajectory / high uncertainty / high `HaltingHead` difficulty), and you rewind the token stream + Full-Attention KV cache back to `t0`, you have three clean places to carry latent information across the rewind:
 
 1. **Selective / Blended DeltaNet State Carry-Over (zero extra parameters!):**
-   - Truncate the 6 Full-Attention KV caches strictly back to `t0` (so explicit token attention sees a clean rewind), while blending the GDN recurrent memory $S_{\text{rewind}} = (1 - \alpha)\, S_{t_0} + \alpha\, S_{t_1}$ (either across all 18 GDN layers, or **only inside the core `[8, 16)`** while hard-rewinding prelude `[0, 8)` and coda `[16, 24)`!).
+   - Truncate the 6 Full-Attention KV caches strictly back to `t0` (so explicit token attention sees a clean rewind), while blending the GDN recurrent memory $`S_{\text{rewind}} = (1 - \alpha)\, S_{t_0} + \alpha\, S_{t_1}`$ (either across all 18 GDN layers, or **only inside the core `[8, 16)`** while hard-rewinding prelude `[0, 8)` and coda `[16, 24)`!).
    - Because GDN's $128\times 128$ state acts like a fast-weight associative scratchpad, this literally carries compressed latent memory of the aborted/navigated branch without keeping its tokens in the prompt or KV cache.
 2. **Looped `WorkspaceEntry` / `Mixer` Carry-Over (reuses the trained loop bridge directly!):**
    - Feed a pooled/final hidden state $m_{\text{nav}}$ from the Navigator pass (or the end of the aborted `t0 → t1` rollout) as `m_prev` into `lm.entry(m_nav, anchor, pi, ri)` and `lm.mixers[k](x, m_nav, pi, ri)` when the Driver re-decodes from `t0`!

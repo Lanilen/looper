@@ -51,22 +51,31 @@ Pass `p = 0` runs the unmodified stock core on `anchor` to produce `m_0` (no `Wo
 ### 2.1 `WorkspaceEntry` (RMS-Matched State Blending)
 At the start of pass `p >= 1`, `m_{p-1}` is RMS-normalized, scale-matched to `anchor`, and blended back into `anchor` with a learned low-rank nonlinear residual:
 
-$$n_s = \text{RMSNorm}(m_{p-1}) \odot w_s, \qquad n_a = \text{RMSNorm}(a) \odot w_a, \qquad \hat{s} = n_s \cdot \frac{\text{RMS}(a)}{\text{RMS}(n_s)}$$
-$$x = a + \tanh(g_s) \odot (\hat{s} - a) + g_m \odot \big(E_b E_a [n_s;\, n_a]\big)$$
+```math
+n_s = \text{RMSNorm}(m_{p-1}) \odot w_s, \qquad n_a = \text{RMSNorm}(a) \odot w_a, \qquad \hat{s} = n_s \cdot \frac{\text{RMS}(a)}{\text{RMS}(n_s)}
+```
 
-where $g_s = g_{s,\text{base}} + g_{s,\text{pass}}[\text{pi}]$ and $g_m = g_{m,\text{base}} + g_{m,\text{pass}}[\text{pi}]$. Because $g_s$ and $g_m$ initialize to zero, an untrained pass `p` receives exact `anchor`.
+```math
+x = a + \tanh(g_s) \odot (\hat{s} - a) + g_m \odot \big(E_b E_a [n_s;\, n_a]\big)
+```
+
+where $`g_s = g_{s,\text{base}} + g_{s,\text{pass}}[\text{pi}]`$ and $`g_m = g_{m,\text{base}} + g_{m,\text{pass}}[\text{pi}]`$. Because $`g_s`$ and $`g_m`$ initialize to zero, an untrained pass `p` receives exact `anchor`.
 
 ### 2.2 Per-Layer Cross-Pass `Mixer`
 Before every core layer `il in [core_start, core_end)` on pass `p >= 1`, a lightweight low-rank mixer injects `m_{p-1}` directly into the residual stream:
 
-$$x \leftarrow x + \delta_\kappa \odot x + \gamma \odot \big(M_b M_a\, \text{RMSNorm}(m_{p-1})\big)$$
+```math
+x \leftarrow x + \delta_\kappa \odot x + \gamma \odot \big(M_b M_a\, \text{RMSNorm}(m_{p-1})\big)
+```
 
-with zero-initialized base + per-pass-slot vectors $\gamma$ and $\delta_\kappa$.
+with zero-initialized base + per-pass-slot vectors $`\gamma`$ and $`\delta_\kappa`$.
 
 ### 2.3 Pass-Invariant `LoRALinear` (`--no-rem`)
 Every linear projection inside core layers `[core_start, core_end)` (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `in_proj_qkv`, `in_proj_z`, `out_proj`, `gate_proj`, `up_proj`, `down_proj`) receives pass-modulated LoRA:
 
-$$y = W x + \frac{\alpha}{r}\, B \big((1 + \Delta_{\text{pass}}[\text{pi}]) \odot (A x)\big)$$
+```math
+y = W x + \frac{\alpha}{r}\, B \big((1 + \Delta_{\text{pass}}[\text{pi}]) \odot (A x)\big)
+```
 
 - **Pass invariance (`use_rem = False` / `--no-rem`):** Upstream looped architectures condition on *remaining passes* (`rem_delta[T - 1 - p]`), which makes pass `p=1` depend on whether `T=2` or `T=4` — breaking early exit (intermediate passes collapsed to `12.2%` when evaluated without knowing `T` in advance). Dropping `rem_*` makes pass `p` **bit-identical regardless of `T_max`**, enabling exact single-trajectory early exit and zero-shot depth extrapolation.
 - **`coda_lora`:** Applied on `[core_end, core_end + coda_lora_layers)` whenever the adapter is active (including `T=1` `SkipGateHead` skips, so skipping never drops back into the stock model's overthinking attractor).
@@ -86,7 +95,7 @@ Instead of `T` separate GDN streams, every GDN layer keeps **exactly one canonic
 
 1. **Pre-step snapshot:** Before running Pass 0 at token $t$, snapshot $S_{t-1}$ for the core GDN layers (on GPU in `llama.cpp`, 0.012 ms).
 2. **Shared read across passes:** Pass 0, Pass 1, ..., Pass $p^*$ all read from the **exact same pre-step $S_{t-1}$** (restoring $S_{t-1}$ before each extra pass `p >= 1`).
-3. **Single commit on exit:** Whichever pass $p^* \in \{0, 1, \dots, T-1\}$ exits for token $t$ (`T=1` skip, `T=2/3` halt, or `T=4` max) commits its post-step state $S_t^{(p^*)}$ as the sole $S_t$ for token $t+1$.
+3. **Single commit on exit:** Whichever pass $`p^* \in \{0, 1, \dots, T-1\}`$ exits for token $t$ (`T=1` skip, `T=2/3` halt, or `T=4` max) commits its post-step state $`S_t^{(p^*)}`$ as the sole $`S_t`$ for token $`t+1`$.
 
 **Two immediate wins:**
 1. **4× smaller GDN cache** (critical for 8 GB GPUs and long 128K contexts).

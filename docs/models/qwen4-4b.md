@@ -36,5 +36,5 @@ Reuse the exact model-independent, 13-gram-decontaminated prompt pool:
 - [ ] Self-distill verified `<4K` traces (`looper.distill9b`).
 - [ ] Train Stage 1 (`--anytime --no-rem --halt-head --skip-gate --freeze-lora-steps 150 --scale-ranks`, easy-token skip-dropout if hybrid) + matched 1-pass control (`--control`) to verify causal recurrence gain and `lora_logit_share < 0.15`.
 - [ ] Run `looper.evalsettle` to confirm Gamma settling parameters and calibrate `halt_thr` / `skip_thr`.
-- [ ] Sweep `<think>`-gated `LoopCD` $\omega \in \{0.0, 0.10, 0.15\}$ (9B likes `0.15`, 0.8B likes `0.0`).
+- [ ] Sweep `<think>`-gated `LoopCD` $`\omega \in \{0.0, 0.10, 0.15\}`$ (9B likes `0.15`, 0.8B likes `0.0`).
 - [ ] Run Stage-2 Dr.GRPO v2 + Stage-2b `--skip-only` re-fit, then export GGUF v3 sidecar.
