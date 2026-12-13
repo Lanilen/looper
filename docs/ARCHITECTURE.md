@@ -1,8 +1,22 @@
 # Looper Architecture
 
-![Looper Two-Tier Adaptive Recurrent Depth & Single Committed GDN State](assets/architecture_flow.png)
+## Overview
 
-This document details every architectural component of `looper` ([looper/model.py](../looper/model.py), [looper/backbones.py](../looper/backbones.py), [looper/generate.py](../looper/generate.py)) and its high-speed `llama.cpp` Vulkan runtime.
+This document explains how `looper` adds adaptive recurrent depth to a **100% frozen** language model ([looper/model.py](../looper/model.py), [looper/backbones.py](../looper/backbones.py), [looper/generate.py](../looper/generate.py)) and how that design is accelerated inside the `llama.cpp` Vulkan runtime.
+
+## How It Works (Intuition)
+
+Think of a frozen transformer as a three-stage assembly line:
+
+1. **The Prelude** reads the incoming token and turns it into an initial contextual representation (`anchor`).
+2. **The Recurrent Core** (the middle quarter of layers) is where the model does its heavy reasoning. Normally every token passes through this section exactly once. Looper adds a tiny, zero-initialized bridge that feeds the core's output back into its own input so ambiguous tokens can loop through the same frozen weights `2` to `4` times before committing.
+3. **The Coda** takes the refined representation and converts it into next-token logits.
+
+Because every new gate and low-rank adapter starts at exact zero, an untrained sidecar changes nothing. Two design choices keep the loop practical on modern hybrid models like `Qwen3.5`:
+- **Ranks scale with model width**, preventing the per-pass LoRAs from hijacking the gradient and ensuring ~85–90% of the gain comes from genuine latent recurrence rather than a shallow 1-pass LoRA.
+- **One committed recurrent memory (`--shared-gdn`)** avoids keeping 4 conflicting copies of the Gated DeltaNet state across passes — shrinking recurrent cache memory 4× and keeping single-token generation bit-exact with batched runs.
+
+![Looper Two-Tier Adaptive Recurrent Depth & Single Committed GDN State](assets/architecture_flow.png)
 
 ---
 

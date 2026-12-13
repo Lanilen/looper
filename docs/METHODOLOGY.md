@@ -6,12 +6,12 @@ Verified end-to-end on `Qwen3.5-9B` (`1920X + R9700`, BF16) and designed to tran
 
 ## 1. Core Architecture (Verified Recipe)
 
-- **Backbone abstraction ([looper/backbones.py](file:///srv/work/src/looper/looper/backbones.py)):** Zero model-family hardcoding — `Qwen35Backbone` (hybrid GDN + FullAttn, M-RoPE) and `StandardCausalBackbone` (dense CausalLM / Qwen 4 template) share one `LoopedLM` (`LoopedQwen35`) interface.
+- **Backbone abstraction ([looper/backbones.py](../looper/backbones.py)):** Zero model-family hardcoding — `Qwen35Backbone` (hybrid GDN + FullAttn, M-RoPE) and `StandardCausalBackbone` (dense CausalLM / Qwen 4 template) share one `LoopedLM` (`LoopedQwen35`) interface.
 - **Macro-block-aligned partitioning:** Core = middle 25% of layers aligned to `macro_block_size` (`[12, 20)` on 32L 9B = 2 full GDN+Attn blocks); `coda_lora_layers` aligned to whole macro-blocks (`4` on 32L 9B).
 - **Rank scaling (`--scale-ranks`):** Scale `lora_rank` and `entry/mixer_rank` proportionally to `hidden_size / 5120` (`lora=12, entry=96, mix=96` on 9B → `17.80M` total params including `HaltingHead` + `SkipGateHead`).
 - **Pass-invariant early-exit design (`--anytime --no-rem --halt-head --skip-gate`):**
   - Drop remaining-pass (`rem_*`) conditioning so pass `p` is bit-identical regardless of `T_max`.
-  - Exact two-stage backward in [train.py](file:///srv/work/src/looper/looper/train.py) keeps only one coda autograd graph alive at a time (`max_diff = 7.45e-9` vs monolithic backward) + ROCm caching-allocator defragment guard (`>28–29 GiB` reserved) -> fits 9B at `L=4096, T=4` inside **`28.4–28.6 GiB`** on a single 32 GB R9700 with `expandable_segments` OFF.
+  - Exact two-stage backward in [looper/train.py](../looper/train.py) keeps only one coda autograd graph alive at a time (`max_diff = 7.45e-9` vs monolithic backward) + ROCm caching-allocator defragment guard (`>28–29 GiB` reserved) -> fits 9B at `L=4096, T=4` inside **`28.4–28.6 GiB`** on a single 32 GB R9700 with `expandable_segments` OFF.
   - `T_max = 4` is the empirical optimum: zero-shot `T=6` extrapolation stayed stable (`53.1%` on `MATH-500-32`) but spent `+1.03` extra passes (`4.05` vs `3.02`) for zero accuracy gain.
 
 ---

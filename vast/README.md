@@ -12,7 +12,7 @@ Zero-friction, zero-dependency (pure Python 3 stdlib) cloud bursting from Windmi
 
 1. **Register the dedicated no-password SSH public key on Vast.ai** (`Account → SSH Keys`):
    - Private/public keypair lives at `~/.ssh/id_ed25519_vast` (synced on both `14600KF + RTX 4070 Ti` and `1920X + R9700`).
-2. **Save your Vast.ai API key** (never under `/srv/work`!):
+2. **Save your Vast.ai API key** (never inside the repository!):
    ```bash
    mkdir -p ~/.config/vast && chmod 700 ~/.config/vast
    printf '%s\n' 'YOUR_VAST_API_KEY' > ~/.config/vast/api_key

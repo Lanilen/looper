@@ -6,5 +6,10 @@ __pycache__/
 *.pt.tmp
 *.egg-info/
 .pytest_cache/
+.venv/
+.env
+dist/
+build/
+.DS_Store
 runs/
 scratch/

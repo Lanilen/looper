@@ -1,6 +1,22 @@
 # The Discretized Gamma Settling Law & Two-Tier Early Exit
 
-This document explains the single most important empirical unlock in `looper`: **recurrent token settling depth follows a Discretized Gamma distribution — not a memoryless Geometric distribution** — and how our two-tier early-exit architecture (`SkipGateHead` + `HaltingHead` + exit-depth `<think>`-gated `LoopCD`) exploits that law to beat fixed-depth looping on **both accuracy and speed**.
+## Overview
+
+The single biggest unlock in `looper` is an empirical finding about how recurrent depth works in practice: **tokens do not settle like memoryless coin flips**. Instead, trivial tokens are already done on pass 1, while genuinely hard reasoning tokens follow a peaked **Discretized Gamma** settling curve centered around passes 2–3. Matching our early-exit mechanism to that two-regime shape beats fixed-depth looping on **both accuracy and speed**.
+
+## Plain-English Intuition
+
+If you loop a transformer 4 times on every single token, most of your extra compute is wasted on easy tokens — punctuation, function words, formatting — whose prediction after pass 1 already matches pass 4. On the other hand, classic adaptive-compute papers often assume a **Geometric** halting prior: every extra pass has the same flat chance of finishing, as if each token flipped a biased coin at every step.
+
+When we measured the true settling depth on held-out reasoning traces, we saw something completely different:
+- **Regime 1 (Easy boilerplate):** A huge fraction of tokens already match their final `T = 4` prediction after pass 0 (`T = 1`). They never needed the loop at all.
+- **Regime 2 (Hard decision tokens):** Once a token actually *does* need recurrence, it rarely finishes immediately — it accumulates refinement across passes 1 → 2 → 3 and settles around a clear mode before trailing off smoothly (a classic **Gamma** shape). That is also why scaling deeper than `T = 4` shows rapid diminishing returns: the Gamma tail past `T = 4` has very little probability mass left.
+
+A single halting gate struggles to represent both regimes cleanly. Separating the decision into **two tiny specialized gates** solves it:
+1. **`SkipGateHead`** runs right after pass 0 and bypasses the loop completely for trivial tokens (`T = 1`).
+2. **`HaltingHead`** watches passes `p >= 2` and exits hard tokens the moment their hidden state stops moving meaningfully, saving `T = 4` for the true pivot steps.
+
+The detailed statistical proof, threshold calibration, and `LoopCD` readout rules follow below.
 
 ---
 

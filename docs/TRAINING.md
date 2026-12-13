@@ -1,6 +1,18 @@
 # Training & Deployment Guide
 
-This guide covers the complete three-stage Looper training pipeline (Stage-1 Mixed Staged-Loop → Stage-2 Dr.GRPO v2 RLVR → Stage-2b Frozen `SkipGateHead` Re-Fit), the mandatory guardrails that prevent LoRA hijacking and static-CE regressions, and GGUF v3 deployment in `llama.cpp`.
+## Overview
+
+Training a Looper sidecar leaves **100% of the base model's weights frozen** and runs in three clean stages, followed by a single-command export to GGUF v3 for native `llama.cpp` Vulkan serving.
+
+## How the Three Stages Fit Together
+
+Naively fine-tuning a loop adapter on a model's own chain-of-thought traces fails for a subtle reason: the base model already predicts its own prose with low loss, so small LoRA weights absorb the entire gradient while the recurrent loop gates stay closed. The three-stage pipeline avoids every trap we hit during development:
+
+1. **Stage 1 — Teach the loop to actually think (`looper.train`):** Mix shortcut-free algorithmic latent tasks (where the model *cannot* lean on chain-of-thought text and must use multiple passes to track state) with benchmark-disjoint reasoning traces. Freeze the LoRAs briefly at the start so the recurrent bridges open first, then train the halting and skip gates alongside anytime supervision across passes `1..4`.
+2. **Stage 2 — Sharpen real-world outcomes (`looper.rlvr`, Dr.GRPO v2):** Never run extra teacher-forced SFT after Stage 1 — that drags `<think>` back toward stock's overthinking habit. Instead, freeze the exit gates and run pure outcome-based verifiable RL (`+1` for a clean, correct answer; `0` otherwise) on strictly decontaminated math prompts.
+3. **Stage 2b — Recalibrate the fast path (`--skip-only`):** Because Stage 2 moves the recurrent representations slightly, run a fast ~15-minute pass with all recurrent and LoRA weights frozen to refit `SkipGateHead` on the final Stage-2 hidden states before exporting to GGUF v3.
+
+The exact recipes, guardrails, commands, and health checks for each stage follow below.
 
 ---
 
